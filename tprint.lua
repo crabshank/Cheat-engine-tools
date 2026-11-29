@@ -755,14 +755,15 @@ local function doubleBytesLE(n)
                 end
                 ---------------------------------------------------------------- keys
                 local function keyLabel(k)
-                    local tk = type(k)
-                    if tk == 'string' then
-                        if string.find(k, '%c') then return escString(k) end
-                        return k
-                    end
-                    if tk == 'number' or tk == 'boolean' then return tostring(k) end
-                    return '<' .. tk .. ' key>'
-                end
+					local tk = type(k)
+					if tk == 'string' then
+						if string.find(k, '%c') then return escString(k) end
+						if k:match('^[%a_][%w_]*$') then return k end
+						return luaStr(k)
+					end
+					if tk == 'number' or tk == 'boolean' then return tostring(k) end
+					return '<' .. tk .. ' key>'
+				end
                 -- next() is raw: __pairs is never consulted.
                 local function orderedKeys(t)
                     local nums, strs, others = {}, {}, {}
