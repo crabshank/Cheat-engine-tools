@@ -353,6 +353,22 @@ Suggested usage:
 * **namecsv(path)**
   * **path**: is a (full path to a) file name (use [[…]] quotes), where a csv will be saved for an probed exe containing named addresses relative to the executable base.
 
+  Possible types in brackets at the end of the description:
+    | Type | Hex jump |
+	| :--- | :---: |
+	| Class | ✔ |
+	| struct | ✔ |
+	| enum | ✔ |
+	| union | ✔ |
+	| Type [fallback] | ✔ |
+	| COL | ✔ |
+	| vfTable | ✔ |
+	| vtable method | 🗙 |
+	| export | 🗙 |
+	| TLS callback | 🗙 |
+	| global constructor | 🗙 |
+	| entry point | 🗙 |
+
 * **loadNames(path)**
 	* **path**: is a (full path to a) file name (use [[…]] quotes), that was saved by `.namecsv(…)`, that will be loaded and its data shown in the disassembler's comments.
    A button is below "Memory Viewer > View > Enumerate DLL's and Symbols", called "ghidraLike names" and clicking it a file selection window to load the names file, or a searchable and clickable list of the offsets. 
