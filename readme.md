@@ -154,7 +154,7 @@ wfm.set(1+4*(0),4) -- increment number in bracket; After executing the whole cod
 
 ## Set_window_content.lua
 
-Currently: Automatically populates the "From" and "To" addresses in the "Memory viewer > Search > Find assembly code" and "File > Save disassembled output" windows with the first and last address of the process that Cheat Engine is attached to.
+Currently: Automatically populates the "From" and "To" addresses in the "Memory viewer > Search > Find assembly code" and "File > Save disassembled output" windows with the first and last address of the process that Cheat Engine is attached to. It also shows the debug toolbar in the Memory Viewer by default.
 
 ## Hex annotate.html
 
