@@ -21,7 +21,8 @@ end
 
 local membersTable={ -- setup windows to change here
 	{shortcut={'Assemblycode1'}, form={'frmAssemblyScan'}, event={'OnShow','form'}},
-	{shortcut={'Savedisassemledoutput1'}, form={'frmSavedisassembly'}, event={'OnClick','shortcut'}}
+	{shortcut={'Savedisassemledoutput1'}, form={'frmSavedisassembly'}, event={'OnClick','shortcut'}},
+	{shortcut={'Showdebugtoolbar1'}} --doClick only, no
 }
 
 local lix=1 -- counter for windows set
@@ -77,33 +78,47 @@ membersTable[2].func=function()
 	toFromExe(2,{'Edit1','Text'},{'Edit2','Text'},nil,true)
 end
 
-local function setupWnd(membersTable,lix)
-	local sa_tmr2=createTimer(getMainForm())
-	local sa_f2=function(sa_tmr2)
-		local mLix=membersTable[lix]
-		local mfr=getMemoryViewForm()
-		local asf=getMember(mfr,mLix.form)
-		if asf~=nil then
-			sa_tmr2.destroy()
-			getMember(mfr,mLix[ mLix.event[2] ])[mLix.event[1]]=mLix.func
-			asf.close()
-			lix=lix+1
-			if lix<=#membersTable then
-				setupWnd(membersTable,lix)
-			end
-		end
-	end
+local function setupWnd(membersTable, lix)
+    local mLix = membersTable[lix]
+    if mLix == nil then return end
 
-	sa_tmr2.Interval=1
-	sa_tmr2.onTimer=sa_f2
+    -- Click-only entry: no form, no event, no func. Nothing to wait for.
+    local clickOnly = (mLix.event == nil)
 
-	local sa_tmr=createTimer(getMainForm())
-	local sa_f=function(sa_tmr)
-		sa_tmr.destroy()
-		getMember(getMemoryViewForm(),membersTable[lix].shortcut).doClick()
-	end
-	sa_tmr.Interval=1
-	sa_tmr.onTimer=sa_f
+    if not clickOnly then
+        local sa_tmr2 = createTimer(getMainForm())
+        sa_tmr2.Interval = 1
+        sa_tmr2.onTimer = function(t)
+            local mfr = getMemoryViewForm()
+            local asf = getMember(mfr, mLix.form)
+            if asf ~= nil then
+                t.destroy()
+                getMember(mfr, mLix[ mLix.event[2] ])[ mLix.event[1] ] = mLix.func
+                asf.close()
+                setupWnd(membersTable, lix + 1)   -- advance HERE
+            end
+        end
+    end
+
+    local sa_tmr = createTimer(getMainForm())
+    sa_tmr.Interval = 1
+    local tries = 0
+    sa_tmr.onTimer = function(t)
+        tries = tries + 1
+        local ok, item = pcall(function()
+            return getMember(getMemoryViewForm(), mLix.shortcut)
+        end)
+        if ok and item ~= nil then
+            t.destroy()
+            item.doClick()
+            if clickOnly then
+                setupWnd(membersTable, lix + 1)   -- and HERE
+            end
+        elseif tries > 5000 then
+            t.destroy()
+            print('shortcut never appeared: ' .. tostring(mLix.shortcut[1]))
+        end
+    end
 end
 
-setupWnd(membersTable,lix)
+setupWnd(membersTable, lix)
