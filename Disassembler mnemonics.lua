@@ -187,6 +187,57 @@ local ops={}
 		end
 	end
 	
+	ops['bt']=function(imm,bin,op1,op2)
+		if imm==true then
+			local bit_pos = tonumber(table.concat(bin):reverse(), 2)
+			return 'Copy '..get_nth(bit_pos + 1)..' bit of '..op1..' to CF'
+		else
+			return 'Copy bit [0,…] '..op2..' of '..op1..' to CF'
+		end
+	end
+
+	ops['bts']=function(imm,bin,op1,op2)
+		if imm==true then
+			local bit_pos = tonumber(table.concat(bin):reverse(), 2)
+			local nth = get_nth(bit_pos + 1)
+			return 'Copy '..nth..' bit of '..op1..' to CF, then set '..nth..' bit to 1'
+		else
+			return 'Copy bit [0,…] '..op2..' of '..op1..' to CF, then set bit ['..op2..'] to 1'
+		end
+	end
+
+	ops['btr']=function(imm,bin,op1,op2)
+		if imm==true then
+			local bit_pos = tonumber(table.concat(bin):reverse(), 2)
+			local nth = get_nth(bit_pos + 1)
+			return 'Copy '..nth..' bit of '..op1..' to CF, then clear '..nth..' bit'
+		else
+			return 'Copy bit [0,…] '..op2..' of '..op1..' to CF, then clear bit ['..op2..']'
+		end
+	end
+
+	ops['btc']=function(imm,bin,op1,op2)
+		if imm==true then
+			local bit_pos = tonumber(table.concat(bin):reverse(), 2)
+			local nth = get_nth(bit_pos + 1)
+			return 'Copy '..nth..' bit of '..op1..' to CF, then invert '..nth..' bit'
+		else
+			return 'Copy bit [0,…] '..op2..' of '..op1..' to CF, then invert bit ['..op2..']'
+		end
+	end
+	
+	ops['bsf']=function(imm,bin,op1,op2)
+		return 'Store index [0,…] of lowest "1" bit in '..op2..' into '..op1..' (ZF=1 if '..op2..'==0)'
+	end
+
+	ops['bsr']=function(imm,bin,op1,op2)
+		return 'Store index [0,…] of highest "1" bit in '..op2..' into '..op1..' (ZF=1 if '..op2..'==0)'
+	end
+
+	ops['popcnt']=function(imm,bin,op1,op2)
+		return 'Count "1" bits in '..op2..' and store in '..op1
+	end
+	
 	ops['or']=function(imm,bin,op1,op2)
 		if imm==true then
 			local r=getOnes(bin)
@@ -266,6 +317,13 @@ function f(sender, address, LastDisassembleData, result, description)
 		local opcd=trim_str(LastDisassembleData['opcode'])
 			if opcd=='lea' then
 				txt=txt..' || Load value in brackets into first operand'
+			elseif opcd=='bswap' then
+				local dst = disassemble(address)
+				local extraField, instruction, bytes, address = splitDisassembledString_fixDblMinus(dst)
+				local op1 = string_match_t(instruction, '%s+(.+)')
+				if op1 ~= nil then
+					txt = txt..' || Reverse byte order of '..op1
+				end
 			elseif opcd=='shufps' or opcd=='shufpd' then
 					local dst = disassemble(address)
 					local extraField, instruction, bytes, address = splitDisassembledString_fixDblMinus(dst)
@@ -403,7 +461,7 @@ function f(sender, address, LastDisassembleData, result, description)
 								n_s=max_s+(imm-min_s)+1
 							end
 							local bn=getBits(n_s,true)
-							local txt1=ops[opcd](true,bn,nil,nil)
+							local txt1=ops[opcd](true,bn,ops1,nil)
 							if txt1~='' then
 								txt=txt..' || '..txt1
 							end
