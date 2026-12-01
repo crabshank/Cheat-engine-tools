@@ -168,7 +168,7 @@ Webpage that allows you to load output from traceCount.lua (`printHits(1,…)`; 
 
 ## tprint.lua
 
-Allows you to print whole lua tables, and variables (even of "userdata" type, if `extended_functions.lua` is also present in the autorun folder). Credit to ripter.
+Allows you to print whole lua tables, and variables (even of "userdata" type). Credit to ripter.
 
 * **tprint( tbl,  max_depth --[[Optional]], pth  --[[Optional]] )**
 	* **tbl**:  the variable to print
