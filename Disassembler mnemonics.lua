@@ -107,9 +107,9 @@ local shfs={}
 	end
 	shfs['sar']=function(op,nimm)
         if nimm==true then
-            return string.format('Shift bits, but disregard sign bit (position: n -> n-%s)',op)
+            return string.format('Shift bits, but preserve sign bit (position: n -> n-%s)',op)
         end
-		return string.format('Shift bits, but disregard sign bit (position: n -> n-%d)',op)
+		return string.format('Shift bits, but preserve sign bit (position: n -> n-%d)',op)
 	end
 
 local ops={}
