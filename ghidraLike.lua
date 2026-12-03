@@ -2831,16 +2831,13 @@ do
     end
 
     if ncListForm ~= nil then
-      local still = false
-      pcall(function()
-        if ncListForm.Visible then
-          ncCall(ncListForm, 'BringToFront', 'bringToFront')
-          still = true
-        end
-      end)
-      if still then return end
-      pcall(function() ncListForm.destroy() end)
-      ncListForm = nil
+      -- ncListForm is nilled in f.OnClose and destroyed nowhere else, so a
+      -- non-nil value means the form is alive. Do not probe it to find out.
+      pcall(function() ncListForm.WindowState = 'wsNormal' end)
+      ncCall(ncListForm, 'Restore', 'restore')
+      ncCall(ncListForm, 'Show', 'show')
+      ncCall(ncListForm, 'BringToFront', 'bringToFront')
+      return
     end
 
     ncBuildIndex()
@@ -2855,6 +2852,8 @@ do
     local lastPattern, lastCase = false, false
 
     local f = createForm(false)
+	f.ShowInTaskBar = 'stAlways'
+
     f.Width, f.Height = 720, 520
     f.Position = 'poScreenCenter'
     f.BorderStyle = 'bsSizeable'
@@ -2999,7 +2998,7 @@ do
     -- list view's mouse message. Do the jump on a timer tick instead, so it
     -- happens outside that message entirely.
     local pendAddr, pendHex, pendFocus = nil, false, false
-    local jumpTimer = createTimer(f, false)
+    local jumpTimer = createTimer(f)
     jumpTimer.Interval = 1
     jumpTimer.OnTimer = function(tt)
       tt.Enabled = false
@@ -3034,7 +3033,7 @@ do
       end
     end)
 
-    local filterTimer = createTimer(f, false)
+    local filterTimer = createTimer(f)
     filterTimer.Interval = 150
     filterTimer.OnTimer = function(t)
       t.Enabled = false
