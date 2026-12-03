@@ -398,12 +398,13 @@ function f(sender, address, LastDisassembleData, result, description)
 									shf_txt=string_format('%s[0]:=%s[1] |',op1,op1)
 								end
 								if bn[2]==0 then
-									shf_txt=shf_txt..string_format(' %s[0]:=%s[0]',op1,op2)
+									shf_txt=shf_txt..string_format(' %s[1]:=%s[0]',op1,op2)
 								else
-									shf_txt=shf_txt..string_format(' %s[0]:=%s[1]',op1,op2)
+									shf_txt=shf_txt..string_format(' %s[1]:=%s[1]',op1,op2)
 								end
 								txt= txt..' || '.. shf_txt
 							end
+
 						
 			elseif shfs[opcd]~=nil then -- shift
 					local dst = disassemble(address)
