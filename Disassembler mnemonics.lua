@@ -309,7 +309,7 @@ ops["test"] = function(imm, bin, op1, op2)
             return ""
         else
             local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1][1] ~= r[1][1][2]) then
+            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
                 by = "bits"
             end
             if stl > 2 then
@@ -335,7 +335,7 @@ ops["xor"] = function(imm, bin, op1, op2)
             return ""
         else
             local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1][1] ~= r[1][1][2]) then
+            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
                 by = "bits"
             end
             if stl > 2 then
@@ -412,7 +412,7 @@ ops["or"] = function(imm, bin, op1, op2)
             return ""
         else
             local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1][1] ~= r[1][1][2]) then
+            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
                 by = "bits"
             end
             if stl > 2 then
