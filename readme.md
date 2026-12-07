@@ -1058,6 +1058,8 @@ The '.old' file will put the instructions' mnemonics in the "Comments" column in
 			xmm0[0..3]=First 4 bytes of xmm0
 			u64[rsp+0x8]=64 bits/8 bytes at rsp+0x8
 
+		This file works for x64/x86 Assembly
+
 N.B. place your own comments before the "〈" character.
 
 ***
