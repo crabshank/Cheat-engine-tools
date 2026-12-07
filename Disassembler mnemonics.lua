@@ -5802,39 +5802,95 @@ function(w, s, e, c)
     )
     )
 
-    add(
-    mk(
-    "packed_cmp",
-    1,
-    set {
-        "pcmpeqb",
-        "pcmpeqw",
-        "pcmpeqd",
-        "pcmpeqq",
-        "pcmpgtb",
-        "pcmpgtw",
-        "pcmpgtd",
-        "pcmpgtq"
-    },
-    function(w, s, e)
-        local o = recOps(w[e])
-        if #o < 2 then
-            return nil
-        end
+    local PCMP_LANE = {
+        b = {bits = 8,  ty = 'i8'},
+        w = {bits = 16, ty = 'i16'},
+        d = {bits = 32, ty = 'i32'},
+        q = {bits = 64, ty = 'i64'}
+    }
 
-        return {d = o[1], s = o[#o], m = w[e].mnem}
+    local PACKED_CMP_LAST = {}
+    for _, k in ipairs{'eq', 'gt'} do
+        for _, s in ipairs{'b', 'w', 'd', 'q'} do
+            local b = 'pcmp' .. k .. s
+            PACKED_CMP_LAST[b]        = true
+            PACKED_CMP_LAST['v' .. b] = true
+        end
+    end
+
+    add(mk('packed_cmp', 1, PACKED_CMP_LAST, function(w, s, e)
+        local m    = w[e].mnem
+        local base = m:gsub('^v', '')
+        local kind, suf = base:match('^pcmp(eq)([bwdq])$')
+        if kind == nil then
+            kind, suf = base:match('^pcmp(gt)([bwdq])$')
+        end
+        if kind == nil then return nil end
+
+        local lane = PCMP_LANE[suf]
+        if lane == nil then return nil end
+
+        local o    = recOps(w[e])
+        local vex  = (m:sub(1, 1) == 'v')
+        local want = vex and 3 or 2
+        if #o ~= want then return nil end
+
+        local rd = ri(o[1])
+        if rd == nil or rd.kind ~= 'vec' or rd.w > 32 then return nil end
+
+        local a = vex and o[2] or o[1]
+        local b = o[want]
+        if not (vecReg(a) or isMem(a)) then return nil end
+        if not (vecReg(b) or isMem(b)) then return nil end
+
+        return {d = o[1], a = a, b = b, m = m, kind = kind,
+        lane = lane, w = rd.w, vex = vex}
     end,
     function(w, s, e, c)
-        local op = c.m:find("eq", 1, true) and "==" or ">"
-        return dstExpr(c.d) ..
-        " = lanemask(" ..
-        srcExpr(c.d) ..
-        " " .. op .. " " .. srcExpr(c.s) .. ")   // ALL-ONES per true lane, not 1; no EFLAGS"
-    end,
-    nil,
-    3
-    )
-    )
+        local bits = c.w * 8
+        local step = c.lane.bits
+        local ty   = c.lane.ty
+        local D    = cell(c.d)
+        local top  = step - 1
+
+        local function operand(o)
+            if isMem(o) then
+                return ty .. '[' .. (memInner(o) or '?') .. ' + i/8]'
+            end
+            return ty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+        end
+
+        local A, B = operand(c.a), operand(c.b)
+        local op   = (c.kind == 'eq') and '==' or '>'
+
+        local body = 'for (i=0; i<' .. bits .. '; i+=' .. step .. ') { ' ..
+        'b = (' .. A .. ' ' .. op .. ' ' .. B .. ') ? 1 : 0; ' ..
+        'setBitRange(' .. D .. ', i, i+' .. top .. ', b) }'
+
+        local note = '   // ' .. c.m .. '; ' ..
+        string_format('%d', bits / step) .. ' x ' .. ty .. ' lanes' ..
+        '; i is a BIT index, ranges inclusive' ..
+        '; b is the per-lane result; setBitRange replicates b across every bit' ..
+        ' in the range (1 = ALL ONES, 0 = zeros)'
+
+        if c.kind == 'gt' then
+            note = note .. '; SIGNED comparison'
+        else
+            note = note .. '; equality is bit-exact, signedness irrelevant'
+        end
+        note = note .. '; no EFLAGS'
+
+        if not c.vex and cell(c.a) == D then
+            note = note .. '; legacy: dst is also src1, each lane read before written'
+        end
+        if c.vex then
+            note = note .. '; bits above ' .. bits .. ' ZEROED'
+        else
+            note = note .. '; bits above 128 UNCHANGED (legacy SSE)'
+        end
+
+        return body .. note
+    end, nil, 3))
 
     add(
     mk(
@@ -5862,6 +5918,119 @@ function(w, s, e, c)
     3
     )
     )
+
+    do
+        local sufs = {'eq','lt','le','unord','neq','nlt','nle','ord',''}
+        for i = 1, #sufs do
+            for _, wid in ipairs{'ps','pd'} do
+                local b = 'cmp' .. sufs[i] .. wid
+                DESTW[b]        = true;  NOFLAGS[b]        = true
+                DESTW['v' .. b] = true;  NOFLAGS['v' .. b] = true
+            end
+        end
+    end
+
+    do
+        for _, k in ipairs{'eq', 'gt'} do
+            for _, s in ipairs{'b', 'w', 'd', 'q'} do
+                DESTW['pcmp' .. k .. s] = true
+            end
+        end
+    end
+
+    local CMP_PRED = {
+        [0] = {suf = 'eq',    inner = '==', neg = false},
+        [1] = {suf = 'lt',    inner = '<',  neg = false},
+        [2] = {suf = 'le',    inner = '<=', neg = false},
+        [3] = {suf = 'unord', special = 'unord'},
+        [4] = {suf = 'neq',   inner = '==', neg = true},
+        [5] = {suf = 'nlt',   inner = '<',  neg = true},
+        [6] = {suf = 'nle',   inner = '<=', neg = true},
+        [7] = {suf = 'ord',   special = 'ord'}
+    }
+
+    add(mk('packed_fcmp', 1, nil, function(w, s, e)
+        local m    = w[e].mnem
+        local base = m:gsub('^v', '')
+        local mid, wid = base:match('^cmp(%a*)(p[sd])$')
+        if mid == nil then return nil end
+
+        local o   = recOps(w[e])
+        local vex = (m:sub(1, 1) == 'v')
+        local pred, imm
+
+        if mid == '' then
+            imm = immOf(o[#o])
+            if imm == nil or imm < 0 or imm > 7 then return nil end
+            pred = CMP_PRED[imm]
+        else
+            for k, v in pairs(CMP_PRED) do
+                if v.suf == mid then pred, imm = v, k break end
+            end
+        end
+        if pred == nil then return nil end
+
+        local hasImm = (mid == '')
+        local want   = (vex and 3 or 2) + (hasImm and 1 or 0)
+        if #o ~= want then return nil end
+
+        local rd = ri(o[1])
+        if rd == nil or rd.kind ~= 'vec' or rd.w > 32 then return nil end
+
+        local a = vex and o[2] or o[1]
+        local b = o[vex and 3 or 2]
+        if not (vecReg(b) or isMem(b)) then return nil end
+
+        return {d = o[1], a = a, b = b, m = m, wid = wid,
+        w = rd.w, pred = pred, imm = imm, vex = vex}
+    end,
+    function(w, s, e, c)
+        local bits = c.w * 8
+        local step = (c.wid == 'pd') and 64 or 32
+        local fty  = (c.wid == 'pd') and 'f64' or 'f32'
+        local D    = cell(c.d)
+        local top  = step - 1
+
+        local function operand(o)
+            if isMem(o) then
+                return fty .. '[' .. (memInner(o) or '?') .. ' + i/8]'
+            end
+            return fty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+        end
+
+        local A, B = operand(c.a), operand(c.b)
+        local cond
+        if c.pred.special == 'unord' then
+            cond = 'isnan(' .. A .. ') or isnan(' .. B .. ')'
+        elseif c.pred.special == 'ord' then
+            cond = 'not (isnan(' .. A .. ') or isnan(' .. B .. '))'
+        elseif c.pred.neg then
+            cond = 'not (' .. A .. ' ' .. c.pred.inner .. ' ' .. B .. ')'
+        else
+            cond = A .. ' ' .. c.pred.inner .. ' ' .. B
+        end
+
+        local body = 'for (i=0; i<' .. bits .. '; i+=' .. step .. ') { ' ..
+        'b = (' .. cond .. ') ? 1 : 0; ' ..
+        'setBitRange(' .. D .. ', i, i+' .. top .. ', b) }'
+
+        local note = '   // ' .. c.m .. ' (imm8=' .. c.imm .. '); ' ..
+        string_format('%d', bits / step) .. ' x ' .. fty .. ' lanes' ..
+        '; i is a BIT index, ranges inclusive' ..
+        '; b is the per-lane result; setBitRange replicates b across every bit' ..
+        ' in the range (1 = ALL ONES, 0 = zeros); no EFLAGS'
+
+        if not c.vex and cell(c.a) == D then
+            note = note .. '; legacy: dst is also src1, each lane read before written'
+        end
+        if c.vex then
+            note = note .. '; bits above ' .. bits .. ' ZEROED'
+        else
+            note = note .. '; bits above 128 UNCHANGED (legacy SSE)'
+        end
+
+        return body .. note
+    end, nil, 3))
 
     ---------------------------------------------------------------- G: atomics
 
