@@ -1036,9 +1036,27 @@ N.B. traces with thousands of steps will use a lot of memory.
 
 ***
 
-## Disassembler mnemonics
+## Disassembler mnemonics.lua(.old)
 
-Simply paste the file into your autorun folder, and it will put the instructions' mnemonics in the "Comments" column in the disassembler.
+The '.old' file will put the instructions' mnemonics in the "Comments" column in the disassembler, if you remove the '.old. extension and delete the 'Disassembler mnemonics.lua' file.
+
+	Disassembler mnemonics.lua guide:
+			u(8/16/32/64/128) - unsigned n-bit value
+			i(8/16/32/64/128) - signed n-bit value
+			f(32/64) - 32/64-bit float/double
+			v(64/128/256/512) - n-bit vector
+		Operations:
+			zx(x) - zero-extend: place the operand-width bit pattern in the low bits, zero the rest
+			sx(x) - sign-extend: replicate the sign bit upward
+			sx32(x) - sign-extend to 32 bits specifically, then the write zero-extends
+		Register/memory aliases:
+			rax[0..3]=eax
+			rax[0..1]=ax
+			rax[0]=al
+			rax[1]=ah
+			r8[0..3]=r8d
+			xmm0[0..3]=First 4 bytes of xmm0
+			u64[rsp+0x8]=64 bits/8 bytes at rsp+0x8
 
 N.B. place your own comments before the "〈" character.
 
