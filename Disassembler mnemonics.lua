@@ -108,6 +108,14 @@ local function getOnes(bin)
     return {r, st}
 end
 
+local function bitUnit(st)
+    if #st > 1 then return "bits" end
+    if #st == 1 and type(st[1]) == "string" and st[1]:find("-", 1, true) then
+        return "bits"
+    end
+    return "bit"
+end
+
 local function getOperandBits(op)
     if not op then
         return nil
@@ -289,10 +297,18 @@ ops["and"] = function(imm, bin, op1, op2)
         if stl == 0 then
             return "Clear all bits"
         else
-            if stl > 2 then
-                st[stl] = "and " .. st[stl]
-            end
-            local s = table.concat(st, ", ")
+			local by = bitUnit(st)
+			local s
+			if stl == 1 then
+				s = st[1]
+			elseif stl == 2 then
+				s = st[1] .. " and " .. st[2]
+			else
+				local copy = {}
+				for i = 1, stl do copy[i] = st[i] end
+				copy[stl] = "and " .. copy[stl]
+				s = table.concat(copy, ", ")
+			end
             return "Clear all bits except: " .. s
         end
     else
@@ -308,14 +324,18 @@ ops["test"] = function(imm, bin, op1, op2)
         if stl == 0 then
             return ""
         else
-            local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
-                by = "bits"
-            end
-            if stl > 2 then
-                st[stl] = "and " .. st[stl]
-            end
-            local s = table.concat(st, ", ")
+			local by = bitUnit(st)
+			local s
+			if stl == 1 then
+				s = st[1]
+			elseif stl == 2 then
+				s = st[1] .. " and " .. st[2]
+			else
+				local copy = {}
+				for i = 1, stl do copy[i] = st[i] end
+				copy[stl] = "and " .. copy[stl]
+				s = table.concat(copy, ", ")
+			end
             return s .. " " .. by .. "==0?"
         end
     elseif op1 == op2 then
@@ -334,14 +354,18 @@ ops["xor"] = function(imm, bin, op1, op2)
         if stl == 0 then
             return ""
         else
-            local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
-                by = "bits"
-            end
-            if stl > 2 then
-                st[stl] = "and " .. st[stl]
-            end
-            local s = table.concat(st, ", ")
+            local by = bitUnit(st)
+			local s
+			if stl == 1 then
+				s = st[1]
+			elseif stl == 2 then
+				s = st[1] .. " and " .. st[2]
+			else
+				local copy = {}
+				for i = 1, stl do copy[i] = st[i] end
+				copy[stl] = "and " .. copy[stl]
+				s = table.concat(copy, ", ")
+			end
             return "Invert: " .. s .. " " .. by
         end
     elseif op1 == op2 then
@@ -411,14 +435,18 @@ ops["or"] = function(imm, bin, op1, op2)
         if stl == 0 then
             return ""
         else
-            local by = "bit"
-            if stl > 1 or (stl == 1 and r[1][1] ~= r[1][2]) then
-                by = "bits"
-            end
-            if stl > 2 then
-                st[stl] = "and " .. st[stl]
-            end
-            local s = table.concat(st, ", ")
+            local by = bitUnit(st)
+            local s
+			if stl == 1 then
+				s = st[1]
+			elseif stl == 2 then
+				s = st[1] .. " and " .. st[2]
+			else
+				local copy = {}
+				for i = 1, stl do copy[i] = st[i] end
+				copy[stl] = "and " .. copy[stl]
+				s = table.concat(copy, ", ")
+			end
             return "Set: " .. s .. " " .. by .. " to 1"
         end
     else
