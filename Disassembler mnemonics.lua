@@ -2115,31 +2115,30 @@ local function conditionFromWriter(w, i, e, cc)
 
         -- test r, r
         if trim(o[1]):upper() == trim(o[2]):upper() then
-            if not live1 and not ALLOW_HISTORICAL_REGISTER_SHORTHAND then
-                return nil
-            end
-
+            if not live1 and not ALLOW_HISTORICAL_REGISTER_SHORTHAND then return nil end
             local a = histRef(o[1], rec.a, aStrict, live1)
             local historical = not live1
+            local note = historical and ('historical value at ' .. addrText(rec.a))
+                or 'zero/sign test'
+            -- TEST clears OF, so SF~=OF reduces to SF.
+            local sgn = '; TEST clears OF, so SF~=OF is just SF'
 
-            local note = historical and ("historical value at " .. addrText(rec.a)) or "zero/sign test"
-
-            if cc == "e" or cc == "z" then
-                return a .. " == 0", note, historical
+            if cc == 'e' or cc == 'z' then return a .. ' == 0', note, historical end
+            if cc == 'ne' or cc == 'nz' then return a .. ' ~= 0', note, historical end
+            if cc == 's'  then return a .. ' < 0',  note, historical end
+            if cc == 'ns' then return a .. ' >= 0', note, historical end
+            if cc == 'l' or cc == 'nge' then
+                return a .. ' < 0', note .. sgn, historical
             end
-
-            if cc == "ne" or cc == "nz" then
-                return a .. " ~= 0", note, historical
+            if cc == 'ge' or cc == 'nl' then
+                return a .. ' >= 0', note .. sgn, historical
             end
-
-            if cc == "s" then
-                return a .. " < 0", note, historical
+            if cc == 'le' or cc == 'ng' then
+                return a .. ' <= 0', note .. sgn, historical
             end
-
-            if cc == "ns" then
-                return a .. " >= 0", note, historical
+            if cc == 'g' or cc == 'nle' then
+                return a .. ' > 0', note .. sgn, historical
             end
-
             return nil
         end
 
@@ -4454,21 +4453,21 @@ local function cmpJcc(id, writer)
 
         if writer == 'test' then
             local A = typedSrcI(c.a)
-            if c.cc == 'e' or c.cc == 'z' then
-                return 'if (' .. A .. ' == 0) goto ' .. target ..
-                    '   // zero test; signedness irrelevant' .. tail
-            end
-            if c.cc == 'ne' or c.cc == 'nz' then
-                return 'if (' .. A .. ' ~= 0) goto ' .. target ..
-                    '   // zero test; signedness irrelevant' .. tail
-            end
-            if c.cc == 's' then
+            if c.cc == 'l' or c.cc == 'nge' then
                 return 'if (' .. A .. ' < 0) goto ' .. target ..
-                    '   // SIGN bit; signedness IS load-bearing' .. tail
+                    '   // SIGN; TEST clears OF' .. tail
             end
-            if c.cc == 'ns' then
+            if c.cc == 'ge' or c.cc == 'nl' then
                 return 'if (' .. A .. ' >= 0) goto ' .. target ..
-                    '   // SIGN bit; signedness IS load-bearing' .. tail
+                    '   // SIGN; TEST clears OF' .. tail
+            end
+            if c.cc == 'le' or c.cc == 'ng' then
+                return 'if (' .. A .. ' <= 0) goto ' .. target ..
+                    '   // signed <= 0; TEST clears OF' .. tail
+            end
+            if c.cc == 'g' or c.cc == 'nle' then
+                return 'if (' .. A .. ' > 0) goto ' .. target ..
+                    '   // signed > 0; TEST clears OF' .. tail
             end
             return nil
         end
