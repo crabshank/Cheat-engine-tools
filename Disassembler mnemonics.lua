@@ -43,14 +43,6 @@ local function commentPrefix(cmt)
     return cmt:sub(1, p + #CMT_OPEN - 1)
 end
 
-local function string_match_t(s, p)
-    local m = string_match(s, p)
-    if m == nil then
-        return nil
-    end
-    return trim(m)
-end
-
 local function get_nth(n)
     local ns = tostring(n)
     local lns = #ns
@@ -153,7 +145,6 @@ local TPL_MAX = 8
 local USE_COMMENT_CACHE = true
 local USE_BACKFILL = false
 local TPL_BACK = 48
-local TPL_AHEAD = TPL_MAX - 1
 local DEC_BUDGET = 600
 
 local decodeCount = 0
@@ -739,6 +730,16 @@ local function memTyped(width, o)
     return tyOf(width) .. '[' .. inner .. ']'
 end
 
+-- Stride is a fact from the SIB scale; element size is an inference.
+local function strideNote(o)
+    if not isMem(o) then return '' end
+    local inner = memInnerRaw(o)
+    if inner == nil then return '' end
+    local sc = inner:match('%*(%d)')
+    if sc == nil then return '' end
+    return '; stride ' .. sc .. ' bytes (SIB scale); element size inferred'
+end
+
 local function gprWiden(expr, destOperand)
     local r = ri(destOperand)
     if r ~= nil and r.kind == 'int' and r.w == 4 then
@@ -890,14 +891,14 @@ end
 fw({"add", "sub", "adc", "sbb", "cmp", "neg"}, ALL6)
 fw({"and", "or", "xor", "test"}, {"c", "z", "s", "o", "p"})
 fw({"inc", "dec"}, {"z", "s", "o", "p", "a"})
-fw({"shl", "shr", "sar", "sal"}, {"c", "z", "s", "o", "p"})
-fw({"rol", "ror", "rcl", "rcr"}, {"c", "o"})
+--fw({"shl", "shr", "sar", "sal"}, {"c", "z", "s", "o", "p"})
+--fw({"rol", "ror", "rcl", "rcr"}, {"c", "o"})
 fw({"imul", "mul"}, {"c", "o"})
 fw({"bsf", "bsr"}, {"z"})
-fw({"popcnt"}, {"c", "z"})
+--fw({"popcnt"}, {"c", "z"})
 fw({"lzcnt", "tzcnt"}, {"c", "z"})
-fw({"bt", "bts", "btr", "btc"}, {"c"})
-fw({"shld", "shrd"}, {"c", "z", "s", "o", "p"})
+--fw({"bt", "bts", "btr", "btc"}, {"c"})
+--fw({"shld", "shrd"}, {"c", "z", "s", "o", "p"})
 fw({"comiss", "comisd", "ucomiss", "ucomisd"}, {"c", "z", "s", "o", "p", "a"})
 
 -- Flags left UNDEFINED. Treated as written, because undefined ~= preserved.
@@ -911,16 +912,16 @@ end
 
 ud({"imul", "mul"}, {"z", "s", "p", "a"})
 ud({"bsf", "bsr"}, {"c", "s", "o", "p", "a"})
-ud({"shl", "shr", "sar", "sal", "shld", "shrd"}, {"o"})
-ud({"rol", "ror", "rcl", "rcr"}, {"o"})
-ud({"popcnt", "lzcnt", "tzcnt"}, {"s", "o", "p", "a"})
-ud({"bt", "bts", "btr", "btc"}, {"z", "s", "o", "p", "a"})
-ud({"ptest", "vptest"}, {"s", "o", "p", "a"})
+--ud({"shl", "shr", "sar", "sal", "shld", "shrd"}, {"o"})
+--ud({"rol", "ror", "rcl", "rcr"}, {"o"})
+ud({"lzcnt", "tzcnt"}, {"s", "o", "p", "a"})
+--ud({"bt", "bts", "btr", "btc"}, {"z", "s", "o", "p", "a"})
+--ud({"ptest", "vptest"}, {"s", "o", "p", "a"})
 fw({'andn'}, {'c', 'z', 's', 'o'})
 ud({'andn'}, {'p', 'a'})
 
-FW["ptest"] = set {"c", "z"}
-FW["vptest"] = set {"c", "z"}
+--FW["ptest"] = set {"c", "z"}
+--FW["vptest"] = set {"c", "z"}
 
 -- Whitelist: mnemonics KNOWN not to touch EFLAGS. Anything else is hostile.
 local NOFLAGS =
@@ -1152,9 +1153,7 @@ local CCOP = {
     le = "<=",
     ng = "<=",
     g = ">",
-    nle = ">",
-    s = "<0",
-    ns = ">=0"
+    nle = ">"
 }
 
 local SIGNED = set {"l", "nge", "ge", "nl", "le", "ng", "g", "nle", "s", "ns", "o", "no"}
@@ -1437,7 +1436,7 @@ local function immShiftCount(rec)
     if #o < 2 then return nil end
     local n = immOf(o[#o])
     if n == nil then return nil end
-    return maskCount(n, o[1])
+    return maskCount(n, o[1], rec)
 end
 
 -- Returns written, undefined, known. A variable count is treated as the
@@ -1882,34 +1881,6 @@ local function cmpJumpNote(a, b, cc)
     return nil
 end
 
-local function origOperandText(o)
-    if type(o) ~= "string" then
-        return tostring(o)
-    end
-
-    local t = trim(o)
-    local v = immOf(t)
-
-    if v ~= nil then
-        if v == 0 then
-            return "0"
-        end
-
-        -- Small positive integers look nicer in decimal.
-        if v > 0 and v < 10 then
-            return tostring(v)
-        end
-
-        if v >= 0 then
-            return string_format("0x%X", v)
-        end
-
-        return string_format("-0x%X", -v)
-    end
-
-    return t
-end
-
 local function operandFamilyIsLive(w, i, e, o)
     local f = fam(o)
     if f == nil then
@@ -1920,9 +1891,6 @@ end
 
 local function histRef(o, writerAddr, strictExpr, live)
     if live then
-        return strictExpr
-    end
-    if HISTORICAL_SHORTHAND_STYLE == 'bare' then
         return strictExpr
     end
     return strictExpr .. '@' .. addrText(writerAddr)
@@ -1953,14 +1921,6 @@ local function floatCmpOperand(o, m)
 
     local w = floatCmpLaneWidth(m)
     return cell(o) .. "[0.." .. (w - 1) .. "]"
-end
-
-local function floatRegSrc(o, m)
-    local r = ri(o)
-    if r == nil or r.kind ~= 'vec' then return nil end
-    local w  = floatCmpLaneWidth(m)
-    local ty = (w == 8) and 'f64' or 'f32'
-    return ty .. ' ' .. cell(o) .. '[0..' .. (w - 1) .. ']'
 end
 
 local function floatCondFromWriter(w, i, e, cc)
@@ -2264,20 +2224,6 @@ local function conditionFromWriter(w, i, e, cc)
     end
 
     return nil
-end
-
-local function affectsNeeded(m, need)
-    local f, u = flagSets(rec)
-
-    for i = 1, #need do
-        local fl = need[i]
-
-        if (f and f[fl]) or (u and u[fl]) then
-            return true
-        end
-    end
-
-    return false
 end
 
 local function nearestResolvableFlagWriter(w, e, cc)
@@ -3344,7 +3290,7 @@ function(w, s, e)
     local k = immOf(o[2])
     if k == nil or k < 0 then return nil end
     local km = ''
-    local masked = maskCount(k, o[1])
+    local masked = maskCount(k, o[1], w[e])
     if masked ~= k then km = '; count masked to 5/6 bits' end
     k = masked
     return {d = o[1], k = k, km = km}
@@ -3374,7 +3320,7 @@ function(w, s, e)
     local k = immOf(o[2])
     if k == nil or k < 0 then return nil end
     local km = ''
-    local masked = maskCount(k, o[1])
+    local masked = maskCount(k, o[1], w[e])
     if masked ~= k then km = '; count masked to 5/6 bits' end
     k = masked
     return {d = o[1], k = k, km = km}
@@ -3406,7 +3352,7 @@ function(w, s, e)
     local k = immOf(o[2])
     if k == nil or k < 0 then return nil end
     local km = ''
-    local masked = maskCount(k, o[1])
+    local masked = maskCount(k, o[1], w[e])
     if masked ~= k then km = '; count masked to 5/6 bits' end
     k = masked
     return {d = o[1], k = k, km = km}
@@ -3428,28 +3374,46 @@ nil,
 )
 )
 
-add(
-mk(
-"rot_const",
-1,
-set {"rol", "ror"},
-function(w, s, e)
+add(mk('rot_const', 1, set{'rol', 'ror'}, function(w, s, e)
     local o = recOps(w[e])
-    if #o ~= 2 then
-        return nil
-    end
-
+    if #o ~= 2 then return nil end
     local k = immOf(o[2])
-    if k == nil then
-        return nil
+    if k == nil or k < 0 then return nil end
+
+    local bits = operandBits(o[1], w[e])
+    if bits == nil then return nil end
+
+    -- Two stages: the 5/6-bit architectural mask, then modulo the
+    -- operand width. ROL/ROR only; RCL/RCR go through carry_chain.
+    local masked = maskCount(k, o[1], w[e])
+    local eff    = masked % bits
+
+    local km = ''
+    if masked ~= k then km = km .. '; count masked to 5/6 bits' end
+    if eff ~= masked then
+        km = km .. '; reduced mod ' .. bits .. ' to ' .. eff
     end
 
-    return {d = o[1], k = k}
+    return {d = o[1], k = eff, raw = k, bits = bits, km = km, m = w[e].mnem}
 end,
 function(w, s, e, c)
-    local rhs = 'rot(' .. srcExprWidth(c.d) .. ', ' .. string_format('%d', c.k) .. ')'
-    return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) ..
-    legacyShiftProse(w[e].mnem, c.k, true)
+    if c.k == 0 then
+        return dstExpr(c.d) .. ' unchanged   // ' .. c.m ..
+            ' count ' .. c.raw .. ' reduces to 0; NO flags written' .. c.km
+    end
+
+    local rhs = 'rot(' .. srcExprWidth(c.d) .. ', ' ..
+        string_format('%d', c.k) .. ')'
+
+    local note = legacyShiftProse(c.m, c.k, true)
+    if c.k == 1 then
+        note = note .. '; OF written (CF xor new MSB for rol, CF xor bit below MSB for ror)'
+    else
+        note = note .. '; OF UNDEFINED'
+    end
+    note = note .. '; SF/ZF/AF/PF UNCHANGED' .. truncNote(c.d) .. c.km
+
+    return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) .. note
 end, nil, 2))
 
 do
@@ -3466,7 +3430,6 @@ add(mk('double_shift', 1, set{'shld', 'shrd'}, function(w, s, e)
     local bits = operandBits(d, w[e])
     if bits == nil then return nil end
 
-    local raw = immOf(o[3])
     local k   = immShiftCount(w[e])
     return {d = d, s = src, bits = bits, k = k, raw = raw,
             left = (w[e].mnem == 'shld'), m = w[e].mnem}
@@ -4453,6 +4416,22 @@ local function cmpJcc(id, writer)
 
         if writer == 'test' then
             local A = typedSrcI(c.a)
+            if c.cc == 'e' or c.cc == 'z' then
+                return 'if (' .. A .. ' == 0) goto ' .. target ..
+                    '   // zero test; signedness irrelevant' .. tail
+            end
+            if c.cc == 'ne' or c.cc == 'nz' then
+                return 'if (' .. A .. ' ~= 0) goto ' .. target ..
+                    '   // zero test; signedness irrelevant' .. tail
+            end
+            if c.cc == 's' then
+                return 'if (' .. A .. ' < 0) goto ' .. target ..
+                    '   // SIGN bit; signedness IS load-bearing' .. tail
+            end
+            if c.cc == 'ns' then
+                return 'if (' .. A .. ' >= 0) goto ' .. target ..
+                    '   // SIGN bit; signedness IS load-bearing' .. tail
+            end
             if c.cc == 'l' or c.cc == 'nge' then
                 return 'if (' .. A .. ' < 0) goto ' .. target ..
                     '   // SIGN; TEST clears OF' .. tail
@@ -4470,6 +4449,15 @@ local function cmpJcc(id, writer)
                     '   // signed > 0; TEST clears OF' .. tail
             end
             return nil
+        end
+
+        -- SF after CMP is the sign of the TRUNCATED difference, which is
+        -- not expressible as a binary comparison: that would be JL.
+        if c.cc == 's' or c.cc == 'ns' then
+            local cond = (c.cc == 's') and 'fl.sf' or 'not fl.sf'
+            return 'if (' .. cond .. ') goto ' .. target ..
+                '   // SF = sign bit of the truncated difference' ..
+                '; NOT signed less-than (that is jl)' .. tail
         end
 
         local A, B = srcExprWidth(c.a), srcExprWidth(c.b)
@@ -4590,36 +4578,30 @@ function(w, s, e, c)
     return lhs .. ' = (' .. cond .. ') ? 1 : 0' .. suffix
 end, nil, 3))
 
-add(
-mk(
-"loop_dec",
-2,
-set {"jnz", "jne", "jz", "je"},
-function(w, s, e)
-    if w[s].mnem ~= "dec" and w[s].mnem ~= "sub" then
-        return nil
-    end
-
+add(mk('loop_dec', 2, set{'jnz', 'jne', 'jz', 'je'}, function(w, s, e)
+    local m0 = w[s].mnem
+    if m0 ~= 'dec' and m0 ~= 'sub' then return nil end
     local o = recOps(w[s])
-    if w[s].mnem == "sub" and immOf(o[2]) ~= 1 then
-        return nil
-    end
-
+    if #o < 1 then return nil end
+    if m0 == 'sub' and immOf(o[2]) ~= 1 then return nil end
     local cc = ccOf(w[e].mnem)
-    if cc == nil then
-        return nil
-    end
-
-    return {d = o[1], cc = cc, t = tgtText(w[e].ops)}
+    if cc == nil then return nil end
+    return {d = o[1], cc = cc, t = tgtText(w[e].ops), m = m0}
 end,
 function(w, s, e, c)
-    local cond = (c.cc == 'ne' or c.cc == 'nz') and '~= 0' or '== 0'
-    return 'do { ... } while (--' .. srcExpr(c.d) .. ' ' .. cond ..
-    ')   // CF preserved by dec'
+    local cnt = typedSrc(c.d)
+    if cnt == nil then return nil end
+    local rel = (c.cc == 'ne' or c.cc == 'nz') and '~= 0' or '== 0'
+    return 'do { ... } while ((' .. cnt .. ' - 1) ' .. rel .. ')' ..
+        '   // counter decremented BEFORE the test' ..
+        '; CF preserved by ' .. c.m .. ' 1' .. truncNote(c.d) .. horizonNote(s)
 end,
-1
-)
-)
+function(w, s, e, c)
+    if not flagsLive(w, s, e, CC[c.cc]) then return false end
+    local taint = undefinedFams(w, s)
+    if taint[fam(c.d)] then return false end
+    return true
+end, 1))
 
 add(mk('loop_tail', 3, JCC_LAST, function(w, s, e)
     local m0 = w[s].mnem
@@ -4820,45 +4802,6 @@ function(w, s, e, c)
     end, nil, 6))
 
     ---------------------------------------------------------------- E: memory
-
-    add(
-    mk(
-    "array_rw",
-    1,
-    set {"mov", "movss", "movsd"},
-    function(w, s, e)
-        local o = recOps(w[e])
-        if #o ~= 2 then
-            return nil
-        end
-
-        local m = isMem(o[2]) and 2 or (isMem(o[1]) and 1 or nil)
-        if m == nil then
-            return nil
-        end
-
-        local inner = memInner(o[m])
-        if inner == nil or not inner:find("*", 1, true) then
-            return nil
-        end
-
-        local sc = inner:match("%*(%d)")
-        if sc ~= nil then
-            return {sc = tonumber(sc), shown = true}
-        end
-
-        return {sc = 1, shown = false}
-    end,
-    function(w, s, e, c)
-        if c.shown then
-            return "stride " .. c.sc .. " bytes   // element size is an inference, stride is the fact"
-        end
-        return "stride 1 bytes   // ModRM default scale; not explicitly shown"
-    end,
-    nil,
-    5
-    )
-    )
 
     add(
     mk(
@@ -6758,7 +6701,7 @@ function(w, s, e, c)
     local rhs = isMem(c.s) and memTyped(c.width, c.s) or typedSrc(c.s)
     rhs = gprWiden(rhs, c.d)
     if lhs == nil or rhs == nil then return nil end
-    return lhs .. ' = ' .. rhs
+    return lhs .. ' = ' .. rhs .. strideNote(c.d) .. strideNote(c.s)
 end, nil, 20))
 
 local ALU_SYM = {add = '+', sub = '-'}
@@ -6917,9 +6860,6 @@ local function explain(T, caps, w, s, e)
             provSquare = " [B]"
             provParen = " (B)"
             break
-        elseif p == "D" then
-            provSquare = " [D]"
-            provParen = " (D)"
         end
     end
 
@@ -6937,8 +6877,6 @@ tpl.explain = explain
 
 ---------------------------------------------------------------- span ownership
 -- Only the LAST address of a matched span carries a translated note.
-local claimed = {}
-local noted = {}
 local commentCache = {}
 local spanMember = {} -- [memberAddress] = headAddress
 
@@ -6966,8 +6904,6 @@ local function writeSee(a, headAddr, dss)
         txt = txt,
         comment = newComment
     }
-
-    noted[a] = nil
 end
 
 -- Sliding window of the lines the view has shown, plus off-screen fill.
@@ -7018,7 +6954,6 @@ function tpl.resetAll()
     tpl.reset()
     visLines, visFirst = {}, nil
     claimed = {}
-    noted = {}
     commentCache = {}
     spanMember = {}
 end
@@ -7199,7 +7134,6 @@ local function f(sender, address, LastDisassembleData, result, description)
                         else
                             txt = note
                         end
-                        noted[address] = true
 
                         if T.n > 1 then
                             local headAddr = w[e].a
@@ -7216,11 +7150,7 @@ local function f(sender, address, LastDisassembleData, result, description)
                                 writeSee(srcAddr, address, w[caps.srcIdx].dss)
                             end
                         end
-                    else
-                        noted[address] = nil
                     end
-                else
-                    noted[address] = nil
                 end
             end
         end
