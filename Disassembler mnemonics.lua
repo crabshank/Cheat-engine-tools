@@ -724,6 +724,15 @@ local function typedSrc(o)
     return t
 end
 
+-- Signed typed source: i32 r10[0..3]. Mirrors typedSrc, which is unsigned.
+local function typedSrcI(o)
+    local r = ri(o)
+    if r == nil or r.kind ~= 'int' then return typedSrc(o) end
+    local t = 'i' .. (r.w * 8) .. ' ' .. cell(o)
+    if r.w < 8 then t = t .. sliceTxt(r) end
+    return t
+end
+
 local function memTyped(width, o)
     local inner = memInner(o)
     if inner == nil then return nil end
@@ -2097,7 +2106,7 @@ local function conditionFromWriter(w, i, e, cc)
             return nil
         end
 
-        local aStrict = condVal(o[1])
+        local aStrict = typedSrcI(o[1])
         if aStrict == nil then
             return nil
         end
@@ -4452,27 +4461,32 @@ local function cmpJcc(id, writer)
         return {a = o[1], b = o[2], cc = cc}
     end,
     function(w, s, e, c)
-        local A, B   = srcExprWidth(c.a), srcExprWidth(c.b)
         local target = tgtText(w[e].ops)
         local tail   = horizonNote(s)
 
         if writer == 'test' then
+            local A = typedSrcI(c.a)
             if c.cc == 'e' or c.cc == 'z' then
-                return 'if (' .. A .. ' == 0) goto ' .. target .. tail
+                return 'if (' .. A .. ' == 0) goto ' .. target ..
+                    '   // zero test; signedness irrelevant' .. tail
             end
             if c.cc == 'ne' or c.cc == 'nz' then
-                return 'if (' .. A .. ' ~= 0) goto ' .. target .. tail
+                return 'if (' .. A .. ' ~= 0) goto ' .. target ..
+                    '   // zero test; signedness irrelevant' .. tail
             end
             if c.cc == 's' then
-                return 'if (' .. A .. ' < 0) goto ' .. target .. '   // sign bit' .. tail
+                return 'if (' .. A .. ' < 0) goto ' .. target ..
+                    '   // SIGN bit; signedness IS load-bearing' .. tail
             end
             if c.cc == 'ns' then
-                return 'if (' .. A .. ' >= 0) goto ' .. target .. tail
+                return 'if (' .. A .. ' >= 0) goto ' .. target ..
+                    '   // SIGN bit; signedness IS load-bearing' .. tail
             end
             return nil
         end
 
-        local op = CCOP[c.cc]
+        local A, B = srcExprWidth(c.a), srcExprWidth(c.b)
+        local op   = CCOP[c.cc]
         if op == nil then
             return 'if (' .. CCEXPR[c.cc] .. ') goto ' .. target ..
                 '   // no comparison form' .. tail
