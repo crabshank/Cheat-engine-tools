@@ -2653,22 +2653,13 @@ local function scalarUpperRange(width)
 end
 
 local function scalarOperandText(o, ty, width)
-    if isMem(o) then
-        return ty .. "[" .. (memInner(o) or "?") .. "]"
-    end
-
-    if vecReg(o) then
-        return cell(o) .. scalarLowRange(width)
-    end
-
+    if isMem(o) then return ty .. "[" .. (memInner(o) or "?") .. "]" end
+    if vecReg(o) then return ty .. ' ' .. cell(o) .. scalarLowRange(width) end
     return rawSrc(o)
 end
 
-local function scalarDstLow(o, width)
-    if vecReg(o) then
-        return cell(o) .. scalarLowRange(width)
-    end
-
+local function scalarDstLow(o, ty, width)
+    if vecReg(o) then return ty .. ' ' .. cell(o) .. scalarLowRange(width) end
     return rawSrc(o)
 end
 
@@ -2930,32 +2921,28 @@ function(w, s, e, c)
         d, a, b = c.o[1], c.o[2], c.o[3]
     end
 
-    local dLow = scalarDstLow(d, c.width)
+    local dLow = scalarDstLow(d, c.ty, c.width)
+    local aLow = scalarDstLow(a, c.ty, c.width)
     local bTxt = scalarOperandText(b, c.ty, c.width)
 
     local expr
     if c.un ~= nil then
         expr = c.un .. '(' .. bTxt .. ')'
     else
-        expr = scalarDstLow(a, c.width) .. ' ' .. c.op .. ' ' .. bTxt
+        expr = aLow .. ' ' .. c.op .. ' ' .. bTxt
     end
 
-    local hi = scalarUpperRange(c.width)   -- '[4..15]' or '[8..15]'
+    local hi = scalarUpperRange(c.width)
 
     if c.form == 'legacy' then
-        -- DEST[MAXVL-1 : width*8] unmodified.
-        return dLow .. ' = ' .. expr ..
-        '; ' .. cell(d) .. hi .. ' preserved' ..
-        '   // scalar ' .. c.ty .. '; only the low lane is computed; ' ..
-        'all bits above ' .. (c.width * 8) .. ' UNCHANGED (legacy SSE)'
+        return dLow .. ' = ' .. expr .. '; ' .. cell(d) .. hi .. ' preserved' ..
+            '   // scalar ' .. c.ty .. '; only the low lane is computed' ..
+            '; all bits above ' .. (c.width * 8) .. ' UNCHANGED (legacy SSE)'
     end
 
-    -- VEX.128: DEST[127 : width*8] := SRC1[...]; DEST[MAXVL-1:128] := 0
-    return dLow .. ' = ' .. expr ..
-    '; ' .. cell(d) .. hi .. ' = ' .. cell(a) .. hi ..
-    '   // VEX scalar ' .. c.ty .. '; bits ' .. (c.width * 8) ..
-    '..127 copied from ' .. cell(a) .. '; bits above 128 ZEROED' ..
-    ' (masked EVEX not detected)'
+    return dLow .. ' = ' .. expr .. '; ' .. cell(d) .. hi .. ' = ' .. cell(a) .. hi ..
+        '   // VEX scalar ' .. c.ty .. '; bits ' .. (c.width * 8) .. '..127 copied from ' ..
+        cell(a) .. '; bits above 128 ZEROED (masked EVEX not detected)'
 end, nil, 2))
 
 local INVALID64 = set{'das', 'daa', 'aaa', 'aas', 'aad', 'aam', 'into', 'pusha', 'popa', 'bound'}
