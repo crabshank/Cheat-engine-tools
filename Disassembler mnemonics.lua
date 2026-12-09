@@ -534,13 +534,6 @@ local function shuffleOps(rec)
     return out
 end
 
-local function maskCount(imm, destOperand)
-    local r = ri(destOperand)
-    local bits = (r and r.w == 8) and 6 or 5
-    local m = (bits == 6) and 63 or 31
-    return imm % (m + 1)
-end
-
 local VOLATILE =
 set {
     "a",
@@ -803,6 +796,29 @@ local function widthFromBytes(bs)
     end
 
     return nil
+end
+
+-- Bit width of an operand, for width-carrying casts.
+local function operandBits(o, rec)
+    local r = ri(o)
+    if r ~= nil then return r.w * 8 end
+    if isMem(o) then
+        local w = memWidth(o) or widthFromBytes(rec and rec.bytes)
+        if w ~= nil then return w * 8 end
+    end
+    return nil
+end
+
+local function maskCount(imm, destOperand, rec)
+    local bits = operandBits(destOperand, rec)
+    local m = (bits == 64) and 63 or 31
+    return imm % (m + 1)
+end
+
+-- i32(x) / u64(x). Width is passed in so an immediate can inherit it.
+local function castW(o, bits, signed)
+    if bits == nil then return nil end
+    return (signed and 'i' or 'u') .. bits .. '(' .. srcExprWidth(o) .. ')'
 end
 
 local function truncNote(destOperand)
@@ -1292,24 +1308,228 @@ set {
     "bt"
 }
 
+    local STRING_STEMS =
+    set {
+        "movs",
+        "cmps",
+        "stos",
+        "lods",
+        "scas",
+        "ins",
+        "outs"
+    }
+
+    local STRING_WIDTHS = {
+        b = 1,
+        w = 2,
+        d = 4,
+        q = 8
+    }
+
+    local STRING_PREFIXES =
+    set {
+        "rep",
+        "repe",
+        "repz",
+        "repne",
+        "repnz"
+    }
+
+local ALL6SET = set(ALL6)
+
+-- Anything that ends the linear execution sequence, or whose flag effect
+-- is not a function of its operands. Reasoning across it is unsound
+-- regardless of what the flag tables say.
+--
+-- SYSCALL: RFLAGS := RFLAGS AND NOT(IA32_FMASK). Which flags survive is a
+--   function of an MSR, not of the instruction. SYSRET loads RFLAGS from
+--   R11 under a mask. IRET* restores RFLAGS from the stack. None is
+--   resolvable statically, and all transfer control.
+--
+-- This test runs BEFORE any table lookup in flagsLive, famLive and
+-- nearestResolvableFlagWriter. That precedence is what makes it safe for
+-- 'ud2' and 'int3' to also appear in NOFLAGS.
+local FLAG_BARRIER = set{
+    'syscall','sysret','sysenter','sysexit',
+    'iret','iretd','iretq',
+    'int','int1','into','ud2','int3',
+    'aaa','aad','aam','aas','daa','das','bound','pusha','popa','arpl'
+}
+
+do
+    -- Corrections to held entries.
+    FW['popcnt'] = ALL6SET;  UNDEF['popcnt'] = nil
+    for _, m in ipairs{'ptest','vptest','vtestps','vtestpd'} do
+        FW[m] = ALL6SET;  UNDEF[m] = nil
+    end
+    for _, m in ipairs{'bt','bts','btr','btc'} do
+        FW[m]    = set{'c'}
+        UNDEF[m] = set{'o','s','a','p'}      -- ZF UNCHANGED
+    end
+
+    -- All six undefined.
+    for _, m in ipairs{'div','idiv'} do UNDEF[m] = ALL6SET end
+
+    -- All six written.
+    for _, m in ipairs{'cmpxchg','xadd','rdrand','rdseed','popfq','popf'} do
+        FW[m] = ALL6SET
+    end
+    -- PCMPxSTRx: AF/PF held UNDEFINED pending verification.
+    for _, m in ipairs{'pcmpistri','pcmpistrm','pcmpestri','pcmpestrm'} do
+        FW[m] = set{'c','z','s','o'};  UNDEF[m] = set{'a','p'}
+    end
+
+    -- ZF only; the other five explicitly unchanged.
+    for _, m in ipairs{'cmpxchg8b','cmpxchg16b','verr','verw','lar','lsl'} do
+        FW[m] = set{'z'}
+    end
+
+    -- Single-flag writers.
+    FW['adcx'] = set{'c'};  FW['adox'] = set{'o'}
+    for _, m in ipairs{'clc','stc','cmc'} do FW[m] = set{'c'} end
+    FW['sahf'] = set{'c','p','a','z','s'}    -- OF unchanged
+
+    -- x87 compares: vendor conflict on OF/SF/AF -> treat as undefined.
+    for _, m in ipairs{'fcomi','fucomi','fcomip','fucomip'} do
+        FW[m] = set{'c','z','p'};  UNDEF[m] = set{'o','s','a'}
+    end
+
+    -- BMI: partial writers.
+    FW['bextr'] = set{'c','o','z'};  UNDEF['bextr'] = set{'s','a','p'}
+    for _, m in ipairs{'blsi','blsmsk','blsr','bzhi'} do
+        FW[m] = set{'c','o','s','z'};  UNDEF[m] = set{'a','p'}
+    end
+
+    -- Flag-free.
+    for _, m in ipairs{'cld','std','cli','sti','lahf','pushfq','pushf',
+                       'pdep','pext','mulx','shlx','shrx','sarx','rorx'} do
+        NOFLAGS[m] = true
+    end
+
+    -- Destination writers, for famLive.
+    for _, m in ipairs{'cmpxchg','xadd','adcx','adox','sahf','lahf','lar','lsl',
+                       'bextr','blsi','blsmsk','blsr','bzhi','pdep','pext',
+                       'mulx','shlx','shrx','sarx','rorx','rdrand','rdseed',
+                       'pcmpistri','pcmpestri','bts','btr','btc'} do
+        DESTW[m] = true
+    end
+    -- Write no register at all.
+    for _, m in ipairs{'verr','verw','clc','stc','cmc','cld','std','cli','sti',
+                       'pushfq','pushf','popfq','popf'} do
+        NO_WRITE[m] = true
+    end
+end
+
+local SHIFTOPS = set{'shl','sal','shr','sar','shld','shrd'}
+local ROTOPS   = set{'rol','ror','rcl','rcr'}
+
+local function immShiftCount(rec)
+    local o = recOps(rec)
+    if #o < 2 then return nil end
+    local n = immOf(o[#o])
+    if n == nil then return nil end
+    return maskCount(n, o[1])
+end
+
+-- Returns written, undefined, known. A variable count is treated as the
+-- worst case: OF may be undefined, so it is reported as undefined.
+local function flagSets(rec)
+    local m = rec.mnem
+
+    if SHIFTOPS[m] then
+        local k = immShiftCount(rec)
+
+        if k == 0 then return nil, nil, true end
+
+        -- Variable count (CL): the count is unknown, so every flag is
+        -- potentially undefined. Worst case, and honest.
+        if k == nil then return nil, ALL6SET, true end
+
+        local o    = recOps(rec)
+        local bits = operandBits(o[1], rec)
+        -- Unknown width is treated as "at or beyond" (conservative).
+        local wide = (bits == nil) or (k >= bits)
+
+        if m == 'shld' or m == 'shrd' then
+            -- Beyond the operand size the RESULT is undefined, so the
+            -- flags derived from it are undefined too.
+            if wide then return nil, ALL6SET, true end
+            if k == 1 then return set{'c','o','s','z','p'}, set{'a'}, true end
+            return set{'c','s','z','p'}, set{'o','a'}, true
+        end
+
+        -- A 1-bit shift always has a defined CF, whatever the width.
+        if k == 1 then return set{'c','o','s','z','p'}, set{'a'}, true end
+
+        -- SHL/SAL/SHR: CF undefined when the masked count reaches the
+        -- operand width. The result is still zero, so SF/ZF/PF are defined.
+        -- SAR is exempt: CF is the sign bit for any non-zero count.
+        if wide and m ~= 'sar' then
+            return set{'s','z','p'}, set{'c','o','a'}, true
+        end
+
+        return set{'c','s','z','p'}, set{'o','a'}, true
+    end
+
+    if ROTOPS[m] then
+        local k = immShiftCount(rec)
+        if k == 0 then return nil, nil, true end
+        -- SF/ZF/AF/PF are unchanged for EVERY count, including unknown,
+        -- so only CF and OF need conservative treatment.
+        if k == 1 then return set{'c','o'}, nil, true end
+        return set{'c'}, set{'o'}, true
+    end
+
+    if m == 'lock' then
+        local raw  = trim(rec.ops)
+        local real = raw:match('^(%a+)')
+        if real then
+            return flagSets({mnem = real:lower(), ops = trim(raw:sub(#real + 1))})
+        end
+        return ALL6SET, ALL6SET, true
+    end
+
+    if STRING_PREFIXES[m] then
+        local base = trim(rec.ops):match('^(%a+)')
+        if base then
+            local stem = base:lower():sub(1, -2)
+            if stem == 'cmps' or stem == 'scas' then return ALL6SET, nil, true end
+            if STRING_STEMS[stem] then return nil, nil, true end
+        end
+        return ALL6SET, ALL6SET, true
+    end
+
+    if m == 'cmpsd' then
+        if trim(rec.ops) ~= '' then return nil, nil, true end
+        return ALL6SET, nil, true
+    end
+
+    local f, u = FW[m], UNDEF[m]
+    return f, u, (f ~= nil or u ~= nil or NOFLAGS[m] == true)
+end
+
 local function flagsLive(w, s, e, need)
     for i = s + 1, e - 1 do
-        local m = w[i].mnem
+        local rec = w[i]
+		local m = rec.mnem
 
-        if m == "call" or m == "jmp" or m == "ret" or ccOf(m) then
+        if m == 'call' or m == 'jmp'
+        or m == 'ret' or m == 'retn' or m == 'retf'
+        or FLAG_BARRIER[m] then
             return false
         end
 
-        local f, u = FW[m], UNDEF[m]
-        for j = 1, #need do
-            local k = need[j]
-            if (f and f[k]) or (u and u[k]) then
-                return false
-            end
-        end
+        -- Jcc / SETcc / CMOVcc read flags; none of them writes flags.
+        local readsOnly = (m:sub(1, 1) == 'j' and ccOf(m) ~= nil)
+            or m:match('^set') or m:match('^cmov')
 
-        if f == nil and not NOFLAGS[m] and not m:match("^cvt") and not m:match("^set") and not m:match("^cmov") then
-            return false -- R4: unknown is hostile
+        if not readsOnly then
+            local f, u, known = flagSets(rec)
+            for j = 1, #need do
+                local k = need[j]
+                if (f and f[k]) or (u and u[k]) then return false end
+            end
+            if not known and not m:match('^cvt') then return false end
         end
     end
     return true
@@ -1320,6 +1540,9 @@ local IMPLICIT_AX_DX = set{'mul', 'imul', 'div', 'idiv'}
 local function famLive(w, s, e, f)
     for i = s + 1, e - 1 do
         local m = w[i].mnem
+		if m == 'ret' or m == 'retn' or m == 'retf' or FLAG_BARRIER[m] then
+            return false
+        end
         local readsFlagsOnly = (m:sub(1, 1) == 'j' and ccOf(m) ~= nil)
 
         if readsFlagsOnly then
@@ -1343,6 +1566,77 @@ local function famLive(w, s, e, f)
         end
     end
     return true
+end
+
+-- Does this instruction leave its destination architecturally undefined?
+local function undefDestHere(rec, o)
+    local m = rec.mnem
+    if m == 'bsf' or m == 'bsr' then
+        return true                       -- undefined when source == 0
+    end
+    if m == 'shld' or m == 'shrd' then
+        local k    = immOf(o[#o])
+        local bits = operandBits(o[1], rec)
+        return (k == nil) or (bits == nil) or (k > bits)
+    end
+    if m == 'bswap' then
+        local r = ri(o[1])
+        return (r ~= nil and r.w == 2)    -- 16-bit BSWAP leaves dest undefined
+    end
+    return false
+end
+
+-- Families whose content may be undefined on entry to record i.
+local function undefinedFams(w, i)
+    -- Kills are only valid inside the segment containing i.
+    local segStart = 1
+    for j = i - 1, 1, -1 do
+        local m = w[j].mnem
+        if m == 'call' or m == 'jmp' or m == 'ret' or m == 'retn' or m == 'retf'
+        or FLAG_BARRIER[m] or ccOf(m) then
+            segStart = j + 1
+            break
+        end
+    end
+
+    local taint = {}
+    for j = 1, i - 1 do
+        local rec = w[j]
+        local m   = rec.mnem
+        local o   = recOps(rec)
+        local f1  = fam(o[1])
+
+        if undefDestHere(rec, o) then
+            if f1 then taint[f1] = true end
+        elseif j >= segStart then
+            if DESTW[m] and f1 then taint[f1] = nil end
+            if TWO_DEST[m] then
+                local f2 = fam(o[2])
+                if f1 then taint[f1] = nil end
+                if f2 then taint[f2] = nil end
+            end
+            if IMPLICIT_AX_DX[m] and #o == 1 then
+                taint['a'] = nil
+                taint['d'] = nil
+            end
+        end
+    end
+    return taint
+end
+
+local HORIZON_NOTE =
+    '; HORIZON: writer is the first visible instruction - earlier undefined-dest writes not checked'
+
+local function horizonNote(i)
+    if i <= 1 then return HORIZON_NOTE end
+    return ''
+end
+
+local JCC_LAST, SETCC_LAST, CMOVCC_LAST = {}, {}, {}
+for cc in pairs(CC) do
+    JCC_LAST['j' .. cc]       = true
+    SETCC_LAST['set' .. cc]   = true
+    CMOVCC_LAST['cmov' .. cc] = true
 end
 
 local function addrText(a)
@@ -1685,13 +1979,18 @@ local function floatCondFromWriter(w, i, e, cc)
         return nil
     end
 
-    -- OF, SF and AF are cleared to 0 by COMISS/COMISD [[69]].
-    -- Signed/overflow/adjust condition codes are therefore meaningless here.
-    for j = 1, #need do
-        local fl = need[j]
-        if fl == "s" or fl == "o" or fl == "a" then
-            return nil
-        end
+    -- OF, SF, AF are cleared to 0, so these conditions are constant.
+    if cc == 's'  then return 'false', 'SF=0; NEVER taken', false end
+    if cc == 'ns' then return 'true',  'SF=0; ALWAYS taken', false end
+    if cc == 'o'  then return 'false', 'OF=0; NEVER taken', false end
+    if cc == 'no' then return 'true',  'OF=0; ALWAYS taken', false end
+    if cc == 'l' or cc == 'nge' then return 'false', 'SF=OF=0; NEVER taken', false end
+    if cc == 'ge' or cc == 'nl' then return 'true', 'SF=OF=0; ALWAYS taken', false end
+    if cc == 'le' or cc == 'ng' then
+        return a .. ' == ' .. b, 'reduces to ZF; equal or unordered', false
+    end
+    if cc == 'g' or cc == 'nle' then
+        return a .. ' ~= ' .. b, 'reduces to not ZF; ordered and unequal', false
     end
 
     if not flagsLive(w, i, e, need) then
@@ -1960,8 +2259,7 @@ local function conditionFromWriter(w, i, e, cc)
 end
 
 local function affectsNeeded(m, need)
-    local f = FW[m]
-    local u = UNDEF[m]
+    local f, u = flagSets(rec)
 
     for i = 1, #need do
         local fl = need[i]
@@ -1983,34 +2281,52 @@ local function nearestResolvableFlagWriter(w, e, cc)
         local rec = w[i]
         local m   = rec.mnem
 
-        if m == 'call' or m == 'jmp' or m == 'ret'
-        or m == 'retn' or m == 'retf' then
+        if m == 'call' or m == 'jmp' or m == 'ret' or m == 'retn' or m == 'retf'
+        or FLAG_BARRIER[m] then
             return nil
         end
 
-        -- Jcc / SETcc / CMOVcc read flags; none of them writes flags.
+        -- Jcc / SETcc / CMOVcc read flags; none writes them.
         local readsOnly = (m:sub(1, 1) == 'j' and ccOf(m) ~= nil)
-        or m:match('^set') or m:match('^cmov')
+            or m:match('^set') or m:match('^cmov')
 
         if readsOnly then
             if m:sub(1, 1) == 'j' then crossed = crossed or rec.a end
         else
-            local expr, note, historical = conditionFromWriter(w, i, e, cc)
+			local expr, note, historical = conditionFromWriter(w, i, e, cc)
             if expr ~= nil then
+                local taint = undefinedFams(w, i)
+                local oo    = recOps(rec)
+                for j = 1, #oo do
+                    local f = fam(oo[j])
+                    if f and taint[f] then
+                        return nil, nil, nil, nil, m, rec.a,
+                            'operand family ' .. f .. ' may be UNDEFINED'
+                    end
+                end
                 if crossed then
                     note = (note or '') ..
-                    '; flags survive the not-taken path of ' .. addrText(crossed)
+                        '; flags survive the not-taken path of ' .. addrText(crossed)
                 end
+				note = (note or '') .. horizonNote(i)
                 return i, expr, note, historical
             end
-            if affectsNeeded(m, need) then
-                return nil, nil, nil, nil, m, rec.a
+        end
+
+            -- One call; two distinct abort reasons.
+            local f, u, known = flagSets(rec)
+
+            for j = 1, #need do
+                local fl = need[j]
+                if (f and f[fl]) or (u and u[fl]) then
+                    return nil, nil, nil, nil, m, rec.a   -- flag conflict
+                end
             end
-            if not NOFLAGS[m] and not NO_WRITE[m] then
-                return nil, nil, nil, nil, m, rec.a
+
+            if not known then
+                return nil, nil, nil, nil, m, rec.a       -- unclassified
             end
         end
-    end
     return nil
 end
 
@@ -3000,16 +3316,16 @@ end,
 function(w, s, e, c)
     local m = c.m
     if m == "cdq" then
-        return "rdx = sx(u32 rax) >> 31   // sign mask for idiv r32"
+        return "u64 rdx = sx(u32 rax) >> 31   // sign mask for idiv r32"
     end
     if m == "cqo" then
-        return "rdx = sx(rax) >> 63     // sign mask for idiv r64"
+        return "u64 rdx = sx(rax) >> 63     // sign mask for idiv r64"
     end
     if m == "cwd" then
-        return "dx = sx(rax[0..1]) >> 15   // sign mask for idiv r16"
+        return "u16 rax[0..1] = sx(rax[0..1]) >> 15   // sign mask for idiv r16"
     end
     if m == "cbw" then
-        return "rax[0..1] = sx(rax[0])   // cbw"
+        return "u16 rax[0..1] = sx(rax[0])   // cbw"
     end
     if m == 'cwde' then return 'u64 rax = zx(sx(rax[0..1]))   // cwde' end
     return 'u64 rax = sx(rax[0..3])   // cdqe'
@@ -3070,7 +3386,9 @@ function(w, s, e)
 
 end,
 function(w, s, e, c)
-    local rhs = 'u(' .. srcExprWidth(c.d) .. ') / ' .. pow2Text(c.k)
+	local rhs = castW(c.d, operandBits(c.d, w[e]), false)
+	if rhs == nil then return nil end
+	rhs = rhs .. ' / ' .. pow2Text(c.k)
     return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) ..
     legacyShiftProse(w[e].mnem, c.k, true) .. c.km
 end,
@@ -3099,7 +3417,9 @@ function(w, s, e)
     return {d = o[1], k = k, km = km}
 end,
 function(w, s, e, c)
-    local rhs = 'i(' .. srcExprWidth(c.d) .. ') / ' .. pow2Text(c.k)
+    local rhs = castW(c.d, operandBits(c.d, w[e]), true)
+	if rhs == nil then return nil end
+	rhs = rhs .. ' / ' .. pow2Text(c.k)
     local rd  = ri(c.d)
     local extra = ''
     if rd ~= nil and rd.kind == 'int' and rd.w == 4 then
@@ -3135,6 +3455,66 @@ function(w, s, e, c)
     local rhs = 'rot(' .. srcExprWidth(c.d) .. ', ' .. string_format('%d', c.k) .. ')'
     return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) ..
     legacyShiftProse(w[e].mnem, c.k, true)
+end, nil, 2))
+
+do
+    DESTW['shld'] = true
+    DESTW['shrd'] = true
+end
+
+add(mk('double_shift', 1, set{'shld', 'shrd'}, function(w, s, e)
+    local o = recOps(w[e])
+    if #o ~= 3 then return nil end
+    local d, src = o[1], o[2]
+    if ri(src) == nil then return nil end          -- src is always a register
+
+    local bits = operandBits(d, w[e])
+    if bits == nil then return nil end
+
+    local raw = immOf(o[3])
+    local k   = immShiftCount(w[e])
+    return {d = d, s = src, bits = bits, k = k, raw = raw,
+            left = (w[e].mnem == 'shld'), m = w[e].mnem}
+end,
+function(w, s, e, c)
+    local W, k = c.bits, c.k
+    local D    = cell(c.d)
+
+    if k == nil then
+        return D .. ' = double-shift(' .. typedSrc(c.d) .. ', ' ..
+            typedSrc(c.s) .. ', ' .. rawSrc(c.m and 'cl' or 'cl') .. ')' ..
+            '   // ' .. c.m .. '; count in CL, unknown' ..
+            '; DEST UNDEFINED if count > ' .. W ..
+            '; CF/OF undefined for count > 1; AF undefined for any non-zero count'
+    end
+
+    if k == 0 then
+        return D .. ' unchanged   // ' .. c.m .. ' count 0 (masked); no flags written'
+    end
+
+    if k > W then
+        return D .. ' = UNDEFINED   // ' .. c.m .. ' count ' .. k ..
+            ' > operand width ' .. W .. '; result AND all six arithmetic flags undefined'
+    end
+
+    local A, B = typedSrc(c.d), typedSrc(c.s)
+    local uw   = 'u' .. W
+    local rhs
+    if c.left then
+        rhs = '(' .. A .. ' * ' .. pow2Text(k) .. ') | (' ..
+            uw .. '(' .. B .. ') / ' .. pow2Text(W - k) .. ')'
+    else
+        rhs = '(' .. uw .. '(' .. A .. ') / ' .. pow2Text(k) .. ') | (' ..
+            B .. ' * ' .. pow2Text(W - k) .. ')'
+    end
+
+    local note = '   // ' .. c.m .. ' ' .. (c.left and 'left' or 'right') ..
+        ' by ' .. k .. '; low/high ' .. k .. ' bits filled from ' .. typedSrc(c.s) ..
+        '; CF = last bit shifted out' ..
+        (k == 1 and '; OF written' or '; OF UNDEFINED') ..
+        '; AF UNDEFINED'
+
+    return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) .. note .. truncNote(c.d)
 end, nil, 2))
 
 add(
@@ -3412,15 +3792,15 @@ function(w, s, e, c)
     local base = dstExpr(c.d, true) .. " = " .. f .. "(" .. rawSrc(c.s) .. ")"
 
     local note
+	local undefDest = '; ' .. rawSrc(c.d) ..
+        ' UNDEFINED when source == 0 (Intel); unchanged on AMD'
 
     if c.m == "bsf" then
-        note =
-        'Store index [0,…] of lowest "1" bit in ' ..
-        rawSrc(c.s) .. " into " .. rawSrc(c.d) .. " (ZF=1 if " .. rawSrc(c.s) .. "==0)"
+        note = 'Store index [0,..] of lowest "1" bit in ' .. rawSrc(c.s) ..
+            " into " .. rawSrc(c.d) .. " (ZF=1 if " .. rawSrc(c.s) .. "==0)" .. undefDest
     elseif c.m == "bsr" then
-        note =
-        'Store index [0,…] of highest "1" bit in ' ..
-        rawSrc(c.s) .. " into " .. rawSrc(c.d) .. " (ZF=1 if " .. rawSrc(c.s) .. "==0)"
+        note = 'Store index [0,..] of highest "1" bit in ' .. rawSrc(c.s) ..
+            " into " .. rawSrc(c.d) .. " (ZF=1 if " .. rawSrc(c.s) .. "==0)" .. undefDest
     elseif c.m == "popcnt" then
         note = 'Count "1" bits in ' .. rawSrc(c.s) .. " and store in " .. rawSrc(c.d)
     elseif c.m == "lzcnt" then
@@ -3508,15 +3888,13 @@ function(w, s, e)
         return nil
     end
 
-    return {magic = magic, k = k, src = src}
+    return {magic = magic, k = k, src = src, d = o0[1], bits = ri(o0[1]).w * 8}
 end,
 function(w, s, e, c)
-    return string_format(
-    "i64 rax = %s / D   // MAGIC=0x%X K=%d: recover D from (MAGIC,K)",
-    srcExpr(c.src),
-    c.magic,
-    c.k
-    )
+    local rhs = 'i' .. c.bits .. '(' .. srcExprWidth(c.src) .. ') / D'
+    return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) ..
+        string_format('   // MAGIC=0x%X K=%d: recover D from (MAGIC,K)', c.magic, c.k) ..
+        '; SIGNED'
 end,
 nil,
 1
@@ -3570,8 +3948,9 @@ function(w, s, e)
     return {k = k1, src = o0[2]}
 end,
 function(w, s, e, c)
-    return "i32 eax = " ..
-    rawSrc(c.src) .. " % " .. (c.k + 1) .. "   // SIGNED: rounds toward zero, unlike and-mask"
+    return 'u64 rax = zx(i32(' .. srcExprWidth(c.src) .. ') % ' .. (c.k + 1) .. ')' ..
+        '   // SIGNED: rounds toward zero, unlike and-mask' ..
+        '; upper 32 bits of rax ZEROED'
 end,
 nil,
 1
@@ -3618,14 +3997,23 @@ end,
 function(w, s, e, c)
     local dv  = pow2Int(c.k)
     local txt = dv and tostring(dv) or ('2^' .. c.k)
+    local rhs = 'i' .. c.bits .. '(' .. srcExprWidth(c.src) .. ') / ' .. txt
+
     local note = 'SIGNED divide by ' .. txt .. '; bias ' ..
-    (dv and (dv - 1) or '?') .. ' added when negative (rounds toward zero)'
+        (dv and (dv - 1) or '?') .. ' added when negative (rounds toward zero)'
     if c.logical then
-        note = note .. '; final shift LOGICAL — low ' .. (c.bits - c.k) ..
-        ' bits agree with a true signed divide, high bits do not'
+        note = note .. '; final shift LOGICAL - low ' .. (c.bits - c.k) ..
+            ' bits agree with a true signed divide, high bits do not'
     end
-    return 'i' .. c.bits .. ' ' .. cell(c.d) .. ' = i(' .. srcExprWidth(c.src) ..
-    ') / ' .. txt .. '   // ' .. note
+
+    local r = ri(c.d)
+    if r ~= nil and r.kind == 'int' and r.w == 4 then
+        note = note .. '; upper 32 bits of ' .. cell(c.d) .. ' ZEROED'
+    elseif r ~= nil and r.kind == 'int' and r.w < 8 then
+        note = note .. '; other bytes of ' .. cell(c.d) .. ' UNCHANGED'
+    end
+
+    return dstExpr(c.d) .. ' = ' .. gprWiden(rhs, c.d) .. '   // ' .. note
 end,
 function(w, s, e, c)
     return famLive(w, s, e, fam(c.src))
@@ -3816,12 +4204,17 @@ end,
 function(w, s, e, c)
     local sgn = c.m == "idiv"
     local num = sgn and "sx(rax)" or "u128(rdx,rax)"
-    local dv = (sgn and "sx(" or "u(") .. srcExpr(c.src) .. ")"
-    return "rax, rdx = " ..
-    num ..
-    " / " ..
-    dv ..
-    ", " .. num .. " %% " .. dv .. "   // quotient->rax, remainder->rdx; TRAPS on /0 or overflow"
+    local S   = srcExprWidth(c.src)
+    local dv
+    if sgn then
+        dv = 'sx(' .. S .. ')'
+    else
+        local bits = operandBits(c.src, w[e])
+        if bits == nil then return nil end
+        dv = 'u' .. bits .. '(' .. S .. ')'
+    end
+    return "u64 rax, u64 rdx = " .. num .. " / " .. dv .. ", " .. num .. " % " .. dv ..
+        "   // quotient->rax, remainder->rdx; TRAPS on /0 or overflow"
 end,
 nil,
 1
@@ -4047,102 +4440,66 @@ end, nil, 2))
 ---------------------------------------------------------------- D: control flow
 
 local function cmpJcc(id, writer)
-    add(
-    mk(
-    id,
-    2,
-    nil,
-    function(w, s, e)
-        if w[s].mnem ~= writer then
-            return nil
-        end
-
+    add(mk(id, 2, JCC_LAST, function(w, s, e)
+        if w[s].mnem ~= writer then return nil end
         local cc = ccOf(w[e].mnem)
-
-        if cc == nil then
-            return nil
-        end
-
-        if w[e].mnem:sub(1, 1) ~= "j" then
-            return nil
-        end
-
+        if cc == nil then return nil end
         local o = recOps(w[s])
-
-        if #o ~= 2 then
+        if #o ~= 2 then return nil end
+        if writer == 'test' and trim(o[1]):upper() ~= trim(o[2]):upper() then
             return nil
         end
-
-        if writer == "test" and trim(o[1]):upper() ~= trim(o[2]):upper() then
-            return nil
-        end
-
-        return {
-            a = o[1],
-            b = o[2],
-            cc = cc
-        }
+        return {a = o[1], b = o[2], cc = cc}
     end,
     function(w, s, e, c)
-        local A = srcExprWidth(c.a)
-        local B = srcExprWidth(c.b)
+        local A, B   = srcExprWidth(c.a), srcExprWidth(c.b)
+        local target = tgtText(w[e].ops)
+        local tail   = horizonNote(s)
 
-        ------------------------------------------------ test r,r
-
-        if writer == "test" then
-            if c.cc == "e" or c.cc == "z" then
-                return "if (" .. A .. " == 0) goto " .. tgtText(w[e].ops)
+        if writer == 'test' then
+            if c.cc == 'e' or c.cc == 'z' then
+                return 'if (' .. A .. ' == 0) goto ' .. target .. tail
             end
-
-            if c.cc == "ne" or c.cc == "nz" then
-                return "if (" .. A .. " ~= 0) goto " .. tgtText(w[e].ops)
+            if c.cc == 'ne' or c.cc == 'nz' then
+                return 'if (' .. A .. ' ~= 0) goto ' .. target .. tail
             end
-
-            if c.cc == "s" then
-                return "if (" .. A .. " < 0) goto " .. tgtText(w[e].ops) .. "   // sign bit"
+            if c.cc == 's' then
+                return 'if (' .. A .. ' < 0) goto ' .. target .. '   // sign bit' .. tail
             end
-
-            if c.cc == "ns" then
-                return "if (" .. A .. " >= 0) goto " .. tgtText(w[e].ops)
+            if c.cc == 'ns' then
+                return 'if (' .. A .. ' >= 0) goto ' .. target .. tail
             end
+            return nil
         end
-
-        ------------------------------------------------ cmp
 
         local op = CCOP[c.cc]
-
         if op == nil then
-            return "if (" ..
-            CCEXPR[c.cc] .. ") goto " .. tgtText(w[e].ops) .. "   // no comparison form"
+            return 'if (' .. CCEXPR[c.cc] .. ') goto ' .. target ..
+                '   // no comparison form' .. tail
         end
 
-        if c.cc == "e" or c.cc == "z" or c.cc == "ne" or c.cc == "nz" then
-            return "if (" .. A .. " " .. op .. " " .. B .. ") goto " .. tgtText(w[e].ops)
+        if c.cc == 'e' or c.cc == 'z' or c.cc == 'ne' or c.cc == 'nz' then
+            return 'if (' .. A .. ' ' .. op .. ' ' .. B .. ') goto ' .. target ..
+                '   // equality is bit-exact' .. tail
         end
 
-        local cast = SIGNED[c.cc] and "i" or "u"
-        local kind = SIGNED[c.cc] and "SIGNED" or "UNSIGNED"
-
-        return "if (" ..
-        cast ..
-        "(" ..
-        A ..
-        ") " ..
-        op ..
-        " " ..
-        cast ..
-        "(" .. B .. ")) goto " .. tgtText(w[e].ops) .. "   // " .. kind
+        local bits = operandBits(c.a, w[s]) or operandBits(c.b, w[s])
+        local CA   = castW(c.a, bits, SIGNED[c.cc])
+        local CB   = castW(c.b, bits, SIGNED[c.cc])
+        if CA == nil or CB == nil then return nil end
+        return 'if (' .. CA .. ' ' .. op .. ' ' .. CB .. ') goto ' .. target ..
+            '   // ' .. (SIGNED[c.cc] and 'SIGNED' or 'UNSIGNED') .. tail
     end,
     function(w, s, e, c)
-        return flagsLive(w, s, e, CC[c.cc])
-    end,
-    1
-    )
-    )
+        if not flagsLive(w, s, e, CC[c.cc]) then return false end
+        local taint = undefinedFams(w, s)
+        if taint[fam(c.a)] or taint[fam(c.b)] then return false end
+        return true
+    end, 1))
 end
 
-cmpJcc("cmp_jcc", "cmp")
-cmpJcc("test_jcc", "test")
+cmpJcc('cmp_jcc', 'cmp')
+cmpJcc('test_jcc', 'test')
 
 add(
 mk(
@@ -4156,7 +4513,7 @@ function(w, s, e)
         return nil
     end
 
-    local srcIdx, expr, note, historical, blkM, blkA =
+	local srcIdx, expr, note, historical, blkM, blkA, blkWhy =
     nearestResolvableFlagWriter(w, e, cc)
 
     return {
@@ -4167,7 +4524,8 @@ function(w, s, e)
         historical = historical,
         srcIdx = srcIdx,
         blkM = blkM,
-        blkA = blkA
+        blkA = blkA,
+		blkWhy = blkWhy
     }
 end,
 function(w, s, e, c)
@@ -4182,8 +4540,8 @@ function(w, s, e, c)
     end
     if c.blkM then
         return 'if (' .. CCEXPR[c.cc] .. ') goto ' .. c.t ..
-        '   // flags last written by ' .. c.blkM .. ' at ' .. addrText(c.blkA) ..
-        '; condition not expressible'
+            '   // flags last written by ' .. c.blkM .. ' at ' .. addrText(c.blkA) ..
+            '; ' .. (c.blkWhy or 'condition not expressible')
     end
     return "if (" .. CCEXPR[c.cc] .. ") goto " .. c.t .. "   // Flags set earlier; exact source unresolved"
 end,
@@ -4192,64 +4550,44 @@ nil,
 )
 )
 
-add(
-mk(
-"setcc",
-1,
-nil,
-function(w, s, e)
+add(mk('setcc', 1, SETCC_LAST, function(w, s, e)
     local cc = ccOf(w[e].mnem)
-
-    if cc == nil or w[e].mnem:sub(1, 3) ~= "set" then
-        return nil
-    end
-
+    if cc == nil then return nil end
     local o = recOps(w[e])
-    if #o ~= 1 then
-        return nil
-    end
-
-    local srcIdx, expr, note, historical, blkM, blkA =
-    nearestResolvableFlagWriter(w, e, cc)
-
-    return {
-        d = o[1],
-        cc = cc,
-        expr = expr,
-        note = note,
-        historical = historical,
-        srcIdx = srcIdx,
-        blkM = blkM,
-        blkA = blkA
-    }
+    if #o ~= 1 then return nil end
+    local srcIdx, expr, note, historical, blkM, blkA, blkWhy =
+        nearestResolvableFlagWriter(w, e, cc)
+    return {d = o[1], cc = cc, expr = expr, note = note,
+            historical = historical, srcIdx = srcIdx,
+            blkM = blkM, blkA = blkA, blkWhy = blkWhy}
 end,
 function(w, s, e, c)
-    local cond = c.expr or CCEXPR[c.cc]
-    local suffix
+    local lhs = dstExpr(c.d)
+    if lhs == nil then return nil end
+
+    local suffix = '   // writes ONE BYTE only'
+    local rd = ri(c.d)
+    if rd ~= nil and rd.kind == 'int' then
+        suffix = suffix .. '; other bytes of ' .. cell(c.d) .. ' UNCHANGED'
+    elseif isMem(c.d) then
+        suffix = suffix .. '; memory byte read-modify-write'
+    end
 
     if c.expr then
-        suffix = "   // SETcc from flags set at " .. addrText(w[c.srcIdx].a)
-
-        if c.note then
-            suffix = suffix .. "; " .. c.note
-        end
-
-        --[[if c.historical then
-            suffix = suffix .. "; historical values, not current"
-        end]]
-    else
-        suffix = "   // writes ONE BYTE only; flags set earlier"
-    end
-    if c.blkM then
+        suffix = suffix .. '; flags set at ' .. addrText(w[c.srcIdx].a)
+        if c.note then suffix = suffix .. '; ' .. c.note end
+        if c.historical then suffix = suffix .. '; historical values, not current' end
+    elseif c.blkM then
         suffix = suffix .. '; flags last written by ' .. c.blkM ..
-        ' at ' .. addrText(c.blkA) .. '; condition not expressible'
+            ' at ' .. addrText(c.blkA) .. '; ' ..
+            (c.blkWhy or 'condition not expressible')
+    else
+        suffix = suffix .. '; flags set earlier, source unresolved'
     end
-    return dstExpr(c.d) .. " = (" .. cond .. ") ? 1 : 0" .. suffix
-end,
-nil,
-3
-)
-)
+
+    local cond = c.expr or CCEXPR[c.cc]
+    return lhs .. ' = (' .. cond .. ') ? 1 : 0' .. suffix
+end, nil, 3))
 
 add(
 mk(
@@ -4282,43 +4620,40 @@ end,
 )
 )
 
-add(
-mk(
-"loop_tail",
-3,
-nil,
-function(w, s, e)
-    if w[s].mnem ~= "inc" and w[s].mnem ~= "add" then
-        return nil
-    end
-    if w[s + 1].mnem ~= "cmp" then
-        return nil
-    end
-
+add(mk('loop_tail', 3, JCC_LAST, function(w, s, e)
+    local m0 = w[s].mnem
+    if m0 ~= 'inc' and m0 ~= 'add' then return nil end
+    if w[s + 1].mnem ~= 'cmp' then return nil end
     local cc = ccOf(w[e].mnem)
-    if cc == nil then
-        return nil
-    end
+    if cc == nil then return nil end
 
+    local o0 = recOps(w[s])
     local o1 = recOps(w[s + 1])
-    if #o1 ~= 2 then
-        return nil
-    end
+    if #o0 < 1 or #o1 ~= 2 then return nil end
 
-    return {i = o1[1], n = o1[2], cc = cc, t = tgtText(w[e].ops)}
+    -- The incremented register MUST be the compared one.
+    if trim(o0[1]):upper() ~= trim(o1[1]):upper() then return nil end
+
+    local step = (m0 == 'inc') and 1 or immOf(o0[2])
+    return {i = o1[1], n = o1[2], cc = cc, step = step,
+            t = tgtText(w[e].ops), srcIdx = s + 1}
 end,
 function(w, s, e, c)
-    local op = CCOP[c.cc] or "?"
-    local cast = SIGNED[c.cc] and "i(" or "u("
-    return "do { ... } while (" ..
-    cast .. srcExpr(c.i) .. ") " .. op .. " " .. cast .. srcExpr(c.n) .. ")   // post-test loop"
+    local op   = CCOP[c.cc] or '?'
+    local bits = operandBits(c.i, w[c.srcIdx]) or operandBits(c.n, w[c.srcIdx])
+    local CA   = castW(c.i, bits, SIGNED[c.cc])
+    local CB   = castW(c.n, bits, SIGNED[c.cc])
+    if CA == nil or CB == nil then return nil end
+    local stepTxt = c.step and ('step ' .. c.step) or 'step unknown'
+    return 'do { ... } while (' .. CA .. ' ' .. op .. ' ' .. CB .. ')' ..
+        '   // post-test loop; ' .. stepTxt .. horizonNote(c.srcIdx)
 end,
 function(w, s, e, c)
-    return flagsLive(w, s + 1, e, CC[c.cc])
-end,
-1
-)
-)
+    if not flagsLive(w, s + 1, e, CC[c.cc]) then return false end
+    local taint = undefinedFams(w, s + 1)
+    if taint[fam(c.i)] or taint[fam(c.n)] then return false end
+    return true
+end, 1))
 
 add(
 mk(
@@ -4472,7 +4807,7 @@ function(w, s, e, c)
     end,
     function(w, s, e, c)
         local pop  = c.far and 0x10 or 0x8
-        local expr = 'return; rsp = rsp + 0x' .. string_format('%X', pop)
+        local expr = 'return; u64 rsp = rsp + 0x' .. string_format('%X', pop)
         local note = '   // Win64 CONVENTION: value would be in rax/xmm0; not verified here'
         if c.n ~= nil and c.n > 0 then
             expr = expr .. ' + 0x' .. string_format('%X', c.n)
@@ -5110,70 +5445,34 @@ nil,
 )
 )
 
-add(
-mk(
-"cmovcc",
-1,
-nil,
-function(w, s, e)
+add(mk('cmovcc', 1, CMOVCC_LAST, function(w, s, e)
     local cc = ccOf(w[e].mnem)
-
-    if cc == nil or w[e].mnem:sub(1, 4) ~= "cmov" then
-        return nil
-    end
-
+    if cc == nil then return nil end
     local o = recOps(w[e])
-    if #o ~= 2 then
-        return nil
-    end
-
-    local srcIdx, expr, note, historical, blkM, blkA =
-    nearestResolvableFlagWriter(w, e, cc)
-
-    return {
-        d = o[1],
-        s = o[2],
-        cc = cc,
-        expr = expr,
-        note = note,
-        historical = historical,
-        srcIdx = srcIdx,
-        blkM = blkM,
-        blkA = blkA
-    }
+    if #o ~= 2 then return nil end
+    local srcIdx, expr, note, historical, blkM, blkA, blkWhy =
+        nearestResolvableFlagWriter(w, e, cc)
+    return {d = o[1], s = o[2], cc = cc, expr = expr, note = note,
+            historical = historical, srcIdx = srcIdx,
+            blkM = blkM, blkA = blkA, blkWhy = blkWhy}
 end,
 function(w, s, e, c)
-    local cond = c.expr or CCEXPR[c.cc]
-    local suffix
-    if c.expr then
-        suffix = '   // CMOVcc from flags set at ' .. addrText(w[c.srcIdx].a)
-        if c.note then
-            suffix = suffix .. '; ' .. c.note
-        end
-        if c.historical then
-            suffix = suffix .. '; historical values, not current'
-        end
-    else
-        suffix = '   // source ALWAYS read, even when not taken'
-    end
-
-    local rd    = ri(c.d)
-    local width = rd and rd.w or memWidth(c.d)
+    local rd = ri(c.d)
+    local width
+    if rd ~= nil then width = rd.w
+    else width = memWidth(c.d) or widthFromBytes(w[e].bytes) end
     if width == nil then return nil end
 
-    -- A 32-bit GPR operand defines all 64 bits by zero-extension.
-    -- 16/8-bit operands are partial writes: no widening, rest preserved.
     local widen = (rd ~= nil and rd.kind == 'int' and rd.w == 4)
 
     local function arm(o)
         local t
         if isMem(o) then
-            local inner = memInner(o)
-            if inner == nil then return nil end
-            t = tyOf(width) .. '[' .. inner .. ']'
+            t = memTyped(width, o)
         else
-            t = srcExprWidth(o)
+            t = typedSrc(o)
         end
+        if t == nil then return nil end
         if widen then return 'zx(' .. t .. ')' end
         return t
     end
@@ -5182,32 +5481,34 @@ function(w, s, e, c)
     if A == nil or B == nil then return nil end
 
     local lhs
-    if isMem(c.d) then
-        lhs = tyOf(width) .. '[' .. (memInner(c.d) or '?') .. ']'
-    elseif widen then
-        lhs = 'u64 ' .. cell(c.d)
+    if isMem(c.d) then lhs = memTyped(width, c.d)
+    elseif widen then lhs = 'u64 ' .. cell(c.d)
+    else lhs = dstExpr(c.d) end
+    if lhs == nil then return nil end
+
+    local suffix = '   // source ALWAYS read, even when not taken'
+    if c.expr then
+        suffix = suffix .. '; flags set at ' .. addrText(w[c.srcIdx].a)
+        if c.note then suffix = suffix .. '; ' .. c.note end
+        if c.historical then suffix = suffix .. '; historical values, not current' end
+    elseif c.blkM then
+        suffix = suffix .. '; flags last written by ' .. c.blkM ..
+            ' at ' .. addrText(c.blkA) .. '; ' ..
+            (c.blkWhy or 'condition not expressible')
     else
-        lhs = dstExpr(c.d)
+        suffix = suffix .. '; flags set earlier, source unresolved'
     end
 
     if widen then
         suffix = suffix .. '; upper 32 bits of ' .. cell(c.d) ..
-        ' ZEROED even when the move is NOT taken'
+            ' ZEROED even when the move is NOT taken'
     elseif rd ~= nil and rd.kind == 'int' and not rd.full then
         suffix = suffix .. '; other bytes of ' .. cell(c.d) .. ' UNCHANGED'
     end
 
-    if c.blkM then
-        suffix = suffix .. '; flags last written by ' .. c.blkM ..
-        ' at ' .. addrText(c.blkA) .. '; condition not expressible'
-    end
-
+    local cond = c.expr or CCEXPR[c.cc]
     return lhs .. ' = (' .. cond .. ') ? ' .. A .. ' : ' .. B .. suffix
-end,
-nil,
-3
-)
-)
+end, nil, 3))
 
 add(mk('shuffle', 1, set{
     'shufps','shufpd','pshufd','pshuflw','pshufhw',
@@ -5846,51 +6147,55 @@ function(w, s, e, c)
         return {d = o[1], a = a, b = b, m = m, kind = kind,
         lane = lane, w = rd.w, vex = vex}
     end,
-    function(w, s, e, c)
-        local bits = c.w * 8
-        local step = c.lane.bits
-        local ty   = c.lane.ty
-        local D    = cell(c.d)
-        local top  = step - 1
+function(w, s, e, c)
+    local bytes = c.w
+    local step  = c.lane.bits / 8
+    local rty   = c.lane.ty
+    local wty   = ({[1] = 'u8', [2] = 'u16', [4] = 'u32', [8] = 'u64'})[step]
+    local ones  = ({[1] = '0xFF', [2] = '0xFFFF',
+                    [4] = '0xFFFFFFFF', [8] = '0xFFFFFFFFFFFFFFFF'})[step]
+    local D     = cell(c.d)
+    local top   = step - 1
 
-        local function operand(o)
-            if isMem(o) then
-                return ty .. '[' .. (memInner(o) or '?') .. ' + i/8]'
-            end
-            return ty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+    local function operand(o)
+        if isMem(o) then
+            return rty .. '[' .. (memInner(o) or '?') .. ' + i]'
         end
+        return rty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+    end
 
-        local A, B = operand(c.a), operand(c.b)
-        local op   = (c.kind == 'eq') and '==' or '>'
+    local A, B = operand(c.a), operand(c.b)
+    local op   = (c.kind == 'eq') and '==' or '>'
+    local slice = wty .. ' ' .. D .. '[i..i+' .. top .. ']'
 
-        local body = 'for (i=0; i<' .. bits .. '; i+=' .. step .. ') { ' ..
-        'b = (' .. A .. ' ' .. op .. ' ' .. B .. ') ? 1 : 0; ' ..
-        'setBitRange(' .. D .. ', i, i+' .. top .. ', b) }'
+    local body = 'for (i=0; i<' .. bytes .. '; i+=' .. step .. ') { ' ..
+        'if (' .. A .. ' ' .. op .. ' ' .. B .. ') { ' .. slice .. ' = ' .. ones .. ' } ' ..
+        'else { ' .. slice .. ' = 0x0 } }'
 
-        local note = '   // ' .. c.m .. '; ' ..
-        string_format('%d', bits / step) .. ' x ' .. ty .. ' lanes' ..
-        '; i is a BIT index, ranges inclusive' ..
-        '; b is the per-lane result; setBitRange replicates b across every bit' ..
-        ' in the range (1 = ALL ONES, 0 = zeros)'
+    local note = '   // ' .. c.m .. '; ' ..
+        string_format('%d', bytes / step) .. ' x ' .. rty .. ' lanes' ..
+        '; i is a BYTE index, ranges inclusive' ..
+        '; read as ' .. rty .. ', written as ' .. wty .. ' mask' ..
+        '; ' .. ones .. ' = all bits 1, 0x0 = all bits 0'
 
-        if c.kind == 'gt' then
-            note = note .. '; SIGNED comparison'
-        else
-            note = note .. '; equality is bit-exact, signedness irrelevant'
-        end
-        note = note .. '; no EFLAGS'
+    if c.kind == 'gt' then
+        note = note .. '; SIGNED comparison'
+    else
+        note = note .. '; equality is bit-exact, signedness irrelevant'
+    end
+    note = note .. '; no EFLAGS'
 
-        if not c.vex and cell(c.a) == D then
-            note = note .. '; legacy: dst is also src1, each lane read before written'
-        end
-        if c.vex then
-            note = note .. '; bits above ' .. bits .. ' ZEROED'
-        else
-            note = note .. '; bits above 128 UNCHANGED (legacy SSE)'
-        end
+    if not c.vex and cell(c.a) == D then
+        note = note .. '; legacy: dst is also src1, each lane read before written'
+    end
+    if c.vex then
+        note = note .. '; bytes above ' .. bytes .. ' ZEROED'
+    else
+        note = note .. '; bytes above 16 UNCHANGED (legacy SSE)'
+    end
 
-        return body .. note
-    end, nil, 3))
+    return body .. note
+end, nil, 3))
 
     add(
     mk(
@@ -5937,6 +6242,31 @@ function(w, s, e, c)
             end
         end
     end
+	
+	do
+    local mirror = {
+        'andpd','andps','orpd','orps',
+        'paddb','paddw','paddd','paddq',
+        'psubb','psubw','psubd','psubq',
+        'pshufb','movddup','movsldup','movshdup',
+        'movlhps','movhlps','movlps','movhps','movlpd','movhpd'
+    }
+    for i = 1, #mirror do
+        local b = mirror[i]
+        NOFLAGS[b] = true;  NOFLAGS['v' .. b] = true
+        DESTW[b]   = true;  DESTW['v' .. b]   = true
+    end
+end
+
+do
+    local cvts = {'cvtss2si','cvtsd2si','cvttss2si','cvttsd2si',
+                  'cvtsi2ss','cvtsi2sd','cvtss2sd','cvtsd2ss',
+                  'cvtps2dq','cvtdq2ps','cvttps2dq','cvtpd2dq','cvtdq2pd',
+                  'vcvtss2si','vcvtsd2si','vcvttss2si','vcvttsd2si',
+                  'vcvtsi2ss','vcvtsi2sd','vcvtss2sd','vcvtsd2ss',
+                  'vcvtps2dq','vcvtdq2ps','vcvttps2dq','vcvtpd2dq','vcvtdq2pd'}
+    for i = 1, #cvts do NOFLAGS[cvts[i]] = true end
+end
 
     local CMP_PRED = {
         [0] = {suf = 'eq',    inner = '==', neg = false},
@@ -5984,53 +6314,56 @@ function(w, s, e, c)
         return {d = o[1], a = a, b = b, m = m, wid = wid,
         w = rd.w, pred = pred, imm = imm, vex = vex}
     end,
-    function(w, s, e, c)
-        local bits = c.w * 8
-        local step = (c.wid == 'pd') and 64 or 32
-        local fty  = (c.wid == 'pd') and 'f64' or 'f32'
-        local D    = cell(c.d)
-        local top  = step - 1
+function(w, s, e, c)
+    local bytes = c.w
+    local step  = (c.wid == 'pd') and 8 or 4
+    local fty   = (c.wid == 'pd') and 'f64' or 'f32'
+    local wty   = (step == 8) and 'u64' or 'u32'
+    local ones  = (step == 8) and '0xFFFFFFFFFFFFFFFF' or '0xFFFFFFFF'
+    local D     = cell(c.d)
+    local top   = step - 1
 
-        local function operand(o)
-            if isMem(o) then
-                return fty .. '[' .. (memInner(o) or '?') .. ' + i/8]'
-            end
-            return fty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+    local function operand(o)
+        if isMem(o) then
+            return fty .. '[' .. (memInner(o) or '?') .. ' + i]'
         end
+        return fty .. ' ' .. cell(o) .. '[i..i+' .. top .. ']'
+    end
 
-        local A, B = operand(c.a), operand(c.b)
-        local cond
-        if c.pred.special == 'unord' then
-            cond = 'isnan(' .. A .. ') or isnan(' .. B .. ')'
-        elseif c.pred.special == 'ord' then
-            cond = 'not (isnan(' .. A .. ') or isnan(' .. B .. '))'
-        elseif c.pred.neg then
-            cond = 'not (' .. A .. ' ' .. c.pred.inner .. ' ' .. B .. ')'
-        else
-            cond = A .. ' ' .. c.pred.inner .. ' ' .. B
-        end
+    local A, B = operand(c.a), operand(c.b)
+    local cond
+    if c.pred.special == 'unord' then
+        cond = 'isnan(' .. A .. ') or isnan(' .. B .. ')'
+    elseif c.pred.special == 'ord' then
+        cond = 'not (isnan(' .. A .. ') or isnan(' .. B .. '))'
+    elseif c.pred.neg then
+        cond = 'not (' .. A .. ' ' .. c.pred.inner .. ' ' .. B .. ')'
+    else
+        cond = A .. ' ' .. c.pred.inner .. ' ' .. B
+    end
 
-        local body = 'for (i=0; i<' .. bits .. '; i+=' .. step .. ') { ' ..
-        'b = (' .. cond .. ') ? 1 : 0; ' ..
-        'setBitRange(' .. D .. ', i, i+' .. top .. ', b) }'
+    local slice = wty .. ' ' .. D .. '[i..i+' .. top .. ']'
+    local body = 'for (i=0; i<' .. bytes .. '; i+=' .. step .. ') { ' ..
+        'if (' .. cond .. ') { ' .. slice .. ' = ' .. ones .. ' } ' ..
+        'else { ' .. slice .. ' = 0x0 } }'
 
-        local note = '   // ' .. c.m .. ' (imm8=' .. c.imm .. '); ' ..
-        string_format('%d', bits / step) .. ' x ' .. fty .. ' lanes' ..
-        '; i is a BIT index, ranges inclusive' ..
-        '; b is the per-lane result; setBitRange replicates b across every bit' ..
-        ' in the range (1 = ALL ONES, 0 = zeros); no EFLAGS'
+    local note = '   // ' .. c.m .. ' (imm8=' .. c.imm .. '); ' ..
+        string_format('%d', bytes / step) .. ' x ' .. fty .. ' lanes' ..
+        '; i is a BYTE index, ranges inclusive' ..
+        '; read as ' .. fty .. ', written as ' .. wty .. ' mask' ..
+        '; ' .. ones .. ' = all bits 1, 0x0 = all bits 0; no EFLAGS'
 
-        if not c.vex and cell(c.a) == D then
-            note = note .. '; legacy: dst is also src1, each lane read before written'
-        end
-        if c.vex then
-            note = note .. '; bits above ' .. bits .. ' ZEROED'
-        else
-            note = note .. '; bits above 128 UNCHANGED (legacy SSE)'
-        end
+    if not c.vex and cell(c.a) == D then
+        note = note .. '; legacy: dst is also src1, each lane read before written'
+    end
+    if c.vex then
+        note = note .. '; bytes above ' .. bytes .. ' ZEROED'
+    else
+        note = note .. '; bytes above 16 UNCHANGED (legacy SSE)'
+    end
 
-        return body .. note
-    end, nil, 3))
+    return body .. note
+end, nil, 3))
 
     ---------------------------------------------------------------- G: atomics
 
@@ -6102,33 +6435,6 @@ function(w, s, e, c)
     )
 
     ---------------------------------------------------------------- String instructions: REP / REPE / REPNE / REPZ / REPNZ
-
-    local STRING_STEMS =
-    set {
-        "movs",
-        "cmps",
-        "stos",
-        "lods",
-        "scas",
-        "ins",
-        "outs"
-    }
-
-    local STRING_WIDTHS = {
-        b = 1,
-        w = 2,
-        d = 4,
-        q = 8
-    }
-
-    local STRING_PREFIXES =
-    set {
-        "rep",
-        "repe",
-        "repz",
-        "repne",
-        "repnz"
-    }
 
     local ACCNAME = {
         [1] = "al",
@@ -6358,6 +6664,22 @@ function(w, s, e, c)
     )
     )
 
+do
+    local function classify(base, writes)
+        if writes then FW[base] = set(ALL6) else NOFLAGS[base] = true end
+    end
+    for stem in pairs(STRING_STEMS) do
+        local writes = (stem == 'cmps' or stem == 'scas')
+        for suf in pairs(STRING_WIDTHS) do
+            local base = stem .. suf
+            classify(base, writes)
+            for pref in pairs(STRING_PREFIXES) do
+                classify(pref .. ' ' .. base, writes)
+            end
+        end
+    end
+end
+
     add(mk('push', 1, set{'push'}, function(w, s, e)
         local o = recOps(w[e])
         if #o ~= 1 then return nil end
@@ -6401,7 +6723,7 @@ function(w, s, e, c)
     function(w, s, e, c)
         local lhs = isMem(c.d) and memTyped(c.width, c.d) or dstExpr(c.d)
         if lhs == nil then return nil end
-        return string_format('%s = %s[rsp]; rsp = rsp + 0x%X',
+        return string_format('%s = %s[rsp]; u64 rsp = rsp + 0x%X',
         lhs, tyOf(c.width), c.width) .. '   // POP: load then increment'
     end, nil, 20))
 
