@@ -3716,51 +3716,52 @@ if c.m ~= 'test' then prose = prose .. truncNote(c.d) end
 return baseTrans .. prose
 end, nil, 4))
 
-add(
-mk(
-"bit_test",
-1,
-set {"bt", "bts", "btr", "btc"},
-function(w, s, e)
+add(mk('bit_test', 1, set{'bt','bts','btr','btc'}, function(w, s, e)
     local o = recOps(w[e])
-    if #o ~= 2 then
-        return nil
-    end
-
-    return {d = o[1], b = o[2], m = w[e].mnem}
+    if #o ~= 2 then return nil end
+    local d, idx = o[1], o[2]
+    local bits = operandBits(d, w[e])
+    if bits == nil then return nil end
+    return {d = d, b = idx, m = w[e].mnem, bits = bits,
+            memDest = (ri(d) == nil), imm = immOf(idx)}
 end,
 function(w, s, e, c)
-    local act =
-    ({
-        bt = "read only",
-        bts = "then SET",
-        btr = "then CLEAR",
-        btc = "then TOGGLE"
-    })[c.m]
+    local act = ({bt = 'read only', bts = 'then SET',
+                  btr = 'then CLEAR', btc = 'then TOGGLE'})[c.m]
+    local actProse = ({bt = '', bts = ', then set it to 1',
+                       btr = ', then clear it', btc = ', then invert it'})[c.m]
 
-    local actProse =
-    ({
-        bt = "",
-        bts = ", then set it to 1",
-        btr = ", then clear it",
-        btc = ", then invert it"
-    })[c.m]
+    local D
+    if c.memDest then
+        D = memTyped(c.bits / 8, c.d)
+    else
+        D = typedSrc(c.d)
+    end
+    if D == nil then return nil end
 
-    local idx = immOf(c.b)
-    local base = "fl.cf = bit(" .. rawSrc(c.d) .. ", " .. rawSrc(c.b) .. "); " .. act
+    local I = c.imm ~= nil and rawSrc(c.b) or typedSrc(c.b)
+    if I == nil then return nil end
 
-    if idx ~= nil and idx >= 0 and idx < MAX_EXACT_INT then
-        local nth = get_nth(math.floor(idx) + 1)
+    local base = 'fl.cf = bit(' .. D .. ', ' .. I .. '); ' .. act
 
-        return base .. "   // Copy the " .. nth .. " bit of " .. rawSrc(c.d) .. " to CF" .. actProse
+    local extra
+    if c.imm ~= nil then
+        extra = ''
+    elseif c.memDest then
+        extra = '; memory form: index UNBOUNDED'
+    else
+        extra = '; index mod ' .. c.bits
     end
 
-    return base .. "   // Copy bit [" .. rawSrc(c.b) .. "] of " .. rawSrc(c.d) .. " to CF" .. actProse
-end,
-nil,
-2
-)
-)
+    local idx = immOf(c.b)
+    if idx ~= nil and idx >= 0 and idx < MAX_EXACT_INT then
+        local nth = get_nth(math.floor(idx) + 1)
+        return base .. '   // Copy the ' .. nth .. ' bit of ' .. D ..
+            ' to CF' .. actProse .. extra .. '; ZF unchanged'
+    end
+    return base .. '   // Copy bit [' .. I .. '] of ' .. D ..
+        ' to CF' .. actProse .. extra .. '; ZF unchanged'
+end, nil, 2))
 
 add(
 mk(
